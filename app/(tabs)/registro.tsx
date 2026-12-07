@@ -1,5 +1,5 @@
 import React, { useCallback, useRef, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from 'expo-router';
@@ -10,6 +10,8 @@ import * as MediaLibrary from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 
 import { ScreenContainer } from '@/components/screen-container';
+import { AppDialogOverlay } from '@/components/app-dialog-overlay';
+import { useAppDialog } from '@/hooks/use-app-dialog';
 import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, normalizeScannerSettings, saveScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
 
 const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
@@ -47,6 +49,7 @@ function toTimeInputs(settings: ScannerSettings): TimeInputs {
 }
 
 export default function AjustesScreen() {
+  const { dialog, showDialog, closeDialog } = useAppDialog();
   const [notificationRules, setNotificationRules] = useState<Record<string, NotificationRule>>({});
   const [globalNotificationsActive, setGlobalNotificationsActive] = useState(true);
   const [saveDetectionImageEnabled, setSaveDetectionImageEnabled] = useState(false);
@@ -161,12 +164,17 @@ export default function AjustesScreen() {
     if (!parsed) {
       if (showError) {
         if (!value.trim()) {
-          Alert.alert('Error', 'Debe completarse el campo');
+          showDialog({
+            title: 'Error',
+            message: 'Debe completarse el campo',
+            type: "error",
+          });
         } else {
-          Alert.alert(
-            'Error',
-            'Formato inválido. Usa: lat,lng\nEjemplo: 40.340719,-3.666870\n\nTambién se admiten coordenadas con coma decimal, por ejemplo:\n40,340719, -3,666870\n\nRangos válidos:\nLatitud: -90 a 90\nLongitud: -180 a 180',
-          );
+          showDialog({
+            title: 'Error',
+            message: 'Formato inválido. Usa: lat,lng\nEjemplo: 40.340719,-3.666870\n\nTambién se admiten coordenadas con coma decimal, por ejemplo:\n40,340719, -3,666870\n\nRangos válidos:\nLatitud: -90 a 90\nLongitud: -180 a 180',
+            type: "error",
+          });
         }
       }
 
@@ -192,7 +200,11 @@ export default function AjustesScreen() {
         setManualGpsEnabled(false);
       } catch (error) {
         console.error('Error disabling manual GPS:', error);
-        Alert.alert('Error', 'No se pudo guardar el ajuste.');
+        showDialog({
+          title: 'Error',
+          message: 'No se pudo guardar el ajuste.',
+          type: "error",
+        });
       }
 
       return;
@@ -211,7 +223,11 @@ export default function AjustesScreen() {
     } catch (error) {
       console.error('Error enabling manual GPS:', error);
       setManualGpsEnabled(false);
-      Alert.alert('Error', 'No se pudo guardar el ajuste.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo guardar el ajuste.',
+        type: "error",
+      });
     }
   };
 
@@ -228,7 +244,11 @@ export default function AjustesScreen() {
       await saveManualGpsCoordinates(manualGpsCoordinates, true);
     } catch (error) {
       console.error('Error saving manual GPS coordinates:', error);
-      Alert.alert('Error', 'No se pudieron guardar las coordenadas.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudieron guardar las coordenadas.',
+        type: "error",
+      });
     }
   };
 
@@ -298,10 +318,11 @@ export default function AjustesScreen() {
       }
 
       if (!coordinates) {
-        Alert.alert(
-          'Ubicación no disponible',
-          'No hay una ubicación GPS disponible ni coordenadas introducidas para abrir el mapa.',
-        );
+        showDialog({
+          title: 'Ubicación no disponible',
+          message: 'No hay una ubicación GPS disponible ni coordenadas introducidas para abrir el mapa.',
+          type: "warning",
+        });
         return;
       }
 
@@ -311,7 +332,11 @@ export default function AjustesScreen() {
       await Linking.openURL(url);
     } catch (error) {
       console.error('Error abriendo Google Maps:', error);
-      Alert.alert('Error', 'No se pudo abrir Google Maps.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo abrir Google Maps.',
+        type: "error",
+      });
     }
   };
 
@@ -330,7 +355,11 @@ export default function AjustesScreen() {
       setBypassRegistrationsEnabled(value);
     } catch (error) {
       console.error('Error saving bypass registrations setting:', error);
-      Alert.alert('Error', 'No se pudo guardar el ajuste.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo guardar el ajuste.',
+        type: "error",
+      });
     }
   };
 
@@ -341,7 +370,11 @@ export default function AjustesScreen() {
         setSaveDetectionImageEnabled(false);
       } catch (error) {
         console.error('Error disabling detection image saving:', error);
-        Alert.alert('Error', 'No se pudo guardar el ajuste.');
+        showDialog({
+          title: 'Error',
+          message: 'No se pudo guardar el ajuste.',
+          type: "error",
+        });
       }
       return;
     }
@@ -357,10 +390,11 @@ export default function AjustesScreen() {
 
       if (!permissionGranted) {
         setSaveDetectionImageEnabled(false);
-        Alert.alert(
-          'Permiso necesario',
-          'Para guardar las capturas de detección debes permitir el acceso a las fotos.',
-        );
+        showDialog({
+          title: 'Permiso necesario',
+          message: 'Para guardar las capturas de detección debes permitir el acceso a las fotos.',
+          type: "warning",
+        });
         return;
       }
 
@@ -369,7 +403,11 @@ export default function AjustesScreen() {
     } catch (error) {
       console.error('Error enabling detection image saving:', error);
       setSaveDetectionImageEnabled(false);
-      Alert.alert('Error', 'No se pudo activar el guardado de capturas.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo activar el guardado de capturas.',
+        type: "error",
+      });
     }
   };
 
@@ -380,7 +418,11 @@ export default function AjustesScreen() {
 
       const available = await Sharing.isAvailableAsync();
       if (!available) {
-        Alert.alert('Error', 'La función de compartir no está disponible en este dispositivo.');
+        showDialog({
+          title: 'Error',
+          message: 'La función de compartir no está disponible en este dispositivo.',
+          type: "error",
+        });
         return;
       }
 
@@ -390,7 +432,11 @@ export default function AjustesScreen() {
       });
     } catch (error) {
       console.error('Error exporting notification rules:', error);
-      Alert.alert('Error', 'No se pudieron exportar las alertas.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudieron exportar las alertas.',
+        type: "error",
+      });
     }
   };
 
@@ -460,7 +506,11 @@ export default function AjustesScreen() {
       const importedCount = Object.keys(importedRules).length;
 
       if (importedCount === 0) {
-        Alert.alert('Importación', 'El archivo no contiene alertas válidas.');
+        showDialog({
+          title: 'Importación',
+          message: 'El archivo no contiene alertas válidas.',
+          type: "warning",
+        });
         return;
       }
 
@@ -474,16 +524,18 @@ export default function AjustesScreen() {
         globalNotificationsActive,
       );
 
-      Alert.alert(
-        'Alertas importadas',
-        `Se han importado ${importedCount} alerta${importedCount === 1 ? '' : 's'}.`,
-      );
+      showDialog({
+        title: 'Alertas importadas',
+        message: `Se han importado ${importedCount} alerta${importedCount === 1 ? '' : 's'}.`,
+        type: "success",
+      });
     } catch (error) {
       console.error('Error importing notification rules:', error);
-      Alert.alert(
-        'Error',
-        'No se pudo importar el archivo de alertas. Comprueba que sea un JSON válido.',
-      );
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo importar el archivo de alertas. Comprueba que sea un JSON válido.',
+        type: "error",
+      });
     }
   };
 
@@ -495,7 +547,11 @@ export default function AjustesScreen() {
       setGlobalNotificationsActive(globalActive);
     } catch (error) {
       console.error('Error saving notification settings:', error);
-      Alert.alert('Error', 'No se pudo guardar la configuración de notificaciones.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo guardar la configuración de notificaciones.',
+        type: "error",
+      });
     }
   };
 
@@ -510,10 +566,18 @@ export default function AjustesScreen() {
       });
       const saved = await saveScannerSettings(settings);
       setTimeInputs(toTimeInputs(saved));
-      Alert.alert('Tiempos guardados', 'Los nuevos tiempos se aplicarán en Cámara al volver a esa pestaña.');
+      showDialog({
+        title: 'Tiempos guardados',
+        message: 'Los nuevos tiempos se aplicarán en Cámara al volver a esa pestaña.',
+        type: "success",
+      });
     } catch (error) {
       console.error('Error saving scanner settings:', error);
-      Alert.alert('Error', 'No se pudieron guardar los tiempos.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudieron guardar los tiempos.',
+        type: "error",
+      });
     }
   };
 
@@ -524,18 +588,23 @@ export default function AjustesScreen() {
   };
 
   const handleDeleteRule = (plate: string) => {
-    Alert.alert('Eliminar Notificación', `¿Deseas eliminar la regla de notificación para ${plate}?`, [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Eliminar',
-        style: 'destructive',
-        onPress: () => {
-          const updated = { ...notificationRules };
-          delete updated[plate];
-          void saveNotificationSettings(updated, globalNotificationsActive);
+    showDialog({
+      title: 'Eliminar Notificación',
+      message: `¿Deseas eliminar la regla de notificación para ${plate}?`,
+      type: "confirm",
+      buttons: [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: () => {
+            const updated = { ...notificationRules };
+            delete updated[plate];
+            void saveNotificationSettings(updated, globalNotificationsActive);
+          },
         },
-      },
-    ]);
+      ],
+    });
   };
 
   const handleOpenEditRule = (plate: string) => {
@@ -563,18 +632,20 @@ export default function AjustesScreen() {
     const existingRule = notificationRules[plate];
 
     if (!isValidSpanishPlate(plate)) {
-      Alert.alert(
-        'Matrícula no válida',
-        'Introduce una matrícula española válida con 4 números y 3 letras.',
-      );
+      showDialog({
+        title: 'Matrícula no válida',
+        message: 'Introduce una matrícula española válida con 4 números y 3 letras.',
+        type: "warning",
+      });
       return;
     }
 
     if (existingRule && existingRule.plate !== editingExistingPlate) {
-      Alert.alert(
-        'Alerta ya configurada',
-        'Esta matrícula ya tiene una alerta configurada. Edita la alerta existente o introduce otra matrícula.',
-      );
+      showDialog({
+        title: 'Alerta ya configurada',
+        message: 'Esta matrícula ya tiene una alerta configurada. Edita la alerta existente o introduce otra matrícula.',
+        type: "warning",
+      });
       return;
     }
 
@@ -896,6 +967,7 @@ export default function AjustesScreen() {
             </View>
           </ScrollView>
         </KeyboardAvoidingView>
+        <AppDialogOverlay dialog={dialog} onClose={closeDialog} />
       </Modal>
     </ScreenContainer>
   );
