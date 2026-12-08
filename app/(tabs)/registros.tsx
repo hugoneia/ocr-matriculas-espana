@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
-import { ActivityIndicator, Alert, DeviceEventEmitter, FlatList, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, DeviceEventEmitter, FlatList, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import { File, Paths } from 'expo-file-system';
@@ -9,6 +9,8 @@ import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from 'expo-router';
 
 import { ScreenContainer } from '@/components/screen-container';
+import { AppDialogOverlay } from '@/components/app-dialog-overlay';
+import { useAppDialog } from '@/hooks/use-app-dialog';
 import {
   appendHomeColumnToCsv,
   mergeImportedHomeRecords,
@@ -127,6 +129,7 @@ function parseSpanishDateTimeToTimestamp(date: string, time: string): number | n
 }
 
 export default function RegistrosScreen() {
+  const { dialog, showDialog, closeDialog } = useAppDialog();
   const [importedPlates, setImportedPlates] = useState<Record<string, ImportedPlateData>>({});
   const [scannedPlates, setScannedPlates] = useState<ScannedPlate[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -263,10 +266,11 @@ export default function RegistrosScreen() {
     const time = manualTime.trim();
 
     if (!/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(plate)) {
-      Alert.alert(
-        'Matrícula no válida',
-        'Introduce una matrícula española válida con 4 números y 3 letras.',
-      );
+      showDialog({
+        title: 'Matrícula no válida',
+        message: 'Introduce una matrícula española válida con 4 números y 3 letras.',
+        type: "warning",
+      });
       return;
     }
 
@@ -279,10 +283,11 @@ export default function RegistrosScreen() {
         !coordinateParts[1].trim() ||
         !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(coordinateParts[0].trim()) ||
         !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(coordinateParts[1].trim())) {
-      Alert.alert(
-        'Coordenadas no válidas',
-        'Introduce latitud y longitud separadas por una coma. También se admiten comas decimales españolas.',
-      );
+      showDialog({
+        title: 'Coordenadas no válidas',
+        message: 'Introduce latitud y longitud separadas por una coma. También se admiten comas decimales españolas.',
+        type: "warning",
+      });
       return;
     }
 
@@ -293,19 +298,21 @@ export default function RegistrosScreen() {
         !Number.isFinite(longitudeNumber) ||
         latitudeNumber < -90 || latitudeNumber > 90 ||
         longitudeNumber < -180 || longitudeNumber > 180) {
-      Alert.alert(
-        'Coordenadas no válidas',
-        'La latitud debe estar entre -90 y 90 y la longitud entre -180 y 180.',
-      );
+      showDialog({
+        title: 'Coordenadas no válidas',
+        message: 'La latitud debe estar entre -90 y 90 y la longitud entre -180 y 180.',
+        type: "warning",
+      });
       return;
     }
 
     if (!/^\d{1,2}:\d{2}(?::\d{2})?$/.test(time) ||
         parseSpanishDateTimeToTimestamp(date, time) === null) {
-      Alert.alert(
-        'Fecha u hora no válidas',
-        'Usa la fecha DD/MM/AAAA y la hora HH:mm o HH:mm:ss. Comprueba que existan realmente.',
-      );
+      showDialog({
+        title: 'Fecha u hora no válidas',
+        message: 'Usa la fecha DD/MM/AAAA y la hora HH:mm o HH:mm:ss. Comprueba que existan realmente.',
+        type: "warning",
+      });
       return;
     }
 
@@ -342,10 +349,11 @@ export default function RegistrosScreen() {
       });
 
       if (duplicate) {
-        Alert.alert(
-          'Registro duplicado',
-          'Ya existe un registro con esa matrícula, fecha y hora.',
-        );
+        showDialog({
+          title: 'Registro duplicado',
+          message: 'Ya existe un registro con esa matrícula, fecha y hora.',
+          type: "warning",
+        });
         return;
       }
 
@@ -411,15 +419,20 @@ export default function RegistrosScreen() {
       setShowManualEntryModal(false);
       await loadScannedPlates();
 
-      Alert.alert(
-        'Registro guardado',
-        plate in importedPlates
+      showDialog({
+        title: 'Registro guardado',
+        message: plate in importedPlates
           ? 'La detección manual se ha añadido al historial.'
           : 'La detección manual se ha añadido al historial. La matrícula no figura en el registro importado.',
-      );
+        type: "success",
+      });
     } catch (error) {
       console.error('Error al guardar el registro manual:', error);
-      Alert.alert('Error', 'No se pudo guardar el registro manual.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo guardar el registro manual.',
+        type: "error",
+      });
     }
   };
 
@@ -427,7 +440,11 @@ export default function RegistrosScreen() {
     try {
       const file = getPlatesFile();
       if (!(await file.info()).exists) {
-        Alert.alert('Domicilio', 'No se encontró el archivo de registros.');
+        showDialog({
+          title: 'Domicilio',
+          message: 'No se encontró el archivo de registros.',
+          type: "info",
+        });
         return;
       }
 
@@ -446,7 +463,11 @@ export default function RegistrosScreen() {
         match[2].trim().replace(/"/g, '') !== item.date ||
         match[3].trim().replace(/"/g, '') !== item.time
       ) {
-        Alert.alert('Domicilio', 'El registro ha cambiado. Recarga el historial e inténtalo de nuevo.');
+        showDialog({
+          title: 'Domicilio',
+          message: 'El registro ha cambiado. Recarga el historial e inténtalo de nuevo.',
+          type: "info",
+        });
         await loadScannedPlates();
         return;
       }
@@ -458,7 +479,11 @@ export default function RegistrosScreen() {
       await loadScannedPlates();
     } catch (error) {
       console.error('Error al actualizar domicilio:', error);
-      Alert.alert('Domicilio', 'No se pudo actualizar la marca de domicilio.');
+      showDialog({
+        title: 'Domicilio',
+        message: 'No se pudo actualizar la marca de domicilio.',
+        type: "error",
+      });
     }
   };
 
@@ -478,10 +503,11 @@ export default function RegistrosScreen() {
       }
     } catch (error) {
       console.error('Error al abrir mapa:', error);
-      Alert.alert(
-        'Error',
-        'Ocurrió un error al intentar abrir el mapa',
-      );
+      showDialog({
+        title: 'Error',
+        message: 'Ocurrió un error al intentar abrir el mapa',
+        type: "error",
+      });
     }
   };
 
@@ -496,23 +522,29 @@ export default function RegistrosScreen() {
       setLastImportNewCount(result.newCount);
       await loadScannedPlates();
 
-      Alert.alert(
-        'Éxito',
-        `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
-      );
+      showDialog({
+        title: 'Éxito',
+        message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
+        type: "success",
+      });
     } catch (error) {
       console.error('Error importing CSV:', error);
-      Alert.alert('Error', 'No se pudo importar el archivo CSV.');
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo importar el archivo CSV.',
+        type: "error",
+      });
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleImportDetectionRecords = () => {
-    Alert.alert(
-      'Importar registros',
-      'Los registros del CSV se añadirán a los registros existentes. Los registros actuales no serán sustituidos ni modificados. ¿Deseas continuar?',
-      [
+    showDialog({
+      title: 'Importar registros',
+      message: 'Los registros del CSV se añadirán a los registros existentes. Los registros actuales no serán sustituidos ni modificados. ¿Deseas continuar?',
+      type: "confirm",
+      buttons: [
         {
           text: 'Cancelar',
           style: 'cancel',
@@ -524,7 +556,7 @@ export default function RegistrosScreen() {
           },
         },
       ],
-    );
+    });
   };
 
   const importDetectionRecords = async () => {
@@ -596,10 +628,11 @@ export default function RegistrosScreen() {
       }
 
       if (importedRows.length === 0) {
-        Alert.alert(
-          'Importar detecciones',
-          'No se encontraron registros válidos en el CSV seleccionado.',
-        );
+        showDialog({
+          title: 'Importar detecciones',
+          message: 'No se encontraron registros válidos en el CSV seleccionado.',
+          type: "warning",
+        });
         return;
       }
 
@@ -679,88 +712,109 @@ export default function RegistrosScreen() {
 
       await loadScannedPlates();
 
-      Alert.alert(
-        'Importar detecciones',
-        `Nuevas: ${importedCount}\nDuplicadas: ${duplicateCount}`,
-      );
+      showDialog({
+        title: 'Importar detecciones',
+        message: `Nuevas: ${importedCount}\nDuplicadas: ${duplicateCount}`,
+        type: "info",
+      });
     } catch (error) {
       console.error('Error importing detection records:', error);
-      Alert.alert(
-        'Importar detecciones',
-        'No se pudieron importar los registros.',
-      );
+      showDialog({
+        title: 'Importar detecciones',
+        message: 'No se pudieron importar los registros.',
+        type: "error",
+      });
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleClearCSV = () => {
-    Alert.alert('Limpiar Registros CSV', '¿Eliminar todas las matrículas importadas?', [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Eliminar',
-        style: 'destructive',
-        onPress: async () => {
-          await AsyncStorage.removeItem(IMPORTED_PLATES_STORAGE_KEY);
-          setImportedPlates({});
-          await loadScannedPlates();
-          Alert.alert('Completado', 'Registros CSV eliminados.');
+    showDialog({
+      title: 'Limpiar Registros CSV',
+      message: '¿Eliminar todas las matrículas importadas?',
+      type: "confirm",
+      buttons: [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: async () => {
+            await AsyncStorage.removeItem(IMPORTED_PLATES_STORAGE_KEY);
+            setImportedPlates({});
+            await loadScannedPlates();
+            showDialog({
+              title: 'Completado',
+              message: 'Registros CSV eliminados.',
+              type: "success",
+            });
+          },
         },
-      },
-    ]);
+      ],
+    });
   };
 
   const handleClearOCR = () => {
-    Alert.alert('Eliminar Registros OCR', '¿Eliminar todas las detecciones guardadas?', [
-      { text: 'Cancelar', style: 'cancel' },
-      {
-        text: 'Eliminar',
-        style: 'destructive',
-        onPress: async () => {
-          const platesFile = getPlatesFile();
-          if ((await platesFile.info()).exists) await platesFile.delete();
-          // Retirar del mapa las marcas nuevas que pertenecen a registros manuales.
-          try {
-            const rawManualKeys = await AsyncStorage.getItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
-            const parsedManualKeys = rawManualKeys ? JSON.parse(rawManualKeys) : [];
-            const manualKeys = Array.isArray(parsedManualKeys)
-              ? parsedManualKeys.filter((key): key is string => typeof key === 'string')
-              : [];
+    showDialog({
+      title: 'Eliminar Registros OCR',
+      message: '¿Eliminar todas las detecciones guardadas?',
+      type: "confirm",
+      buttons: [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: async () => {
+            const platesFile = getPlatesFile();
+            if ((await platesFile.info()).exists) await platesFile.delete();
+            // Retirar del mapa las marcas nuevas que pertenecen a registros manuales.
+            try {
+              const rawManualKeys = await AsyncStorage.getItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
+              const parsedManualKeys = rawManualKeys ? JSON.parse(rawManualKeys) : [];
+              const manualKeys = Array.isArray(parsedManualKeys)
+                ? parsedManualKeys.filter((key): key is string => typeof key === 'string')
+                : [];
 
-            if (manualKeys.length > 0) {
-              const rawMapKeys = await AsyncStorage.getItem(MAP_NEW_RECORD_KEYS_STORAGE_KEY);
-              const parsedMapKeys = rawMapKeys ? JSON.parse(rawMapKeys) : [];
+              if (manualKeys.length > 0) {
+                const rawMapKeys = await AsyncStorage.getItem(MAP_NEW_RECORD_KEYS_STORAGE_KEY);
+                const parsedMapKeys = rawMapKeys ? JSON.parse(rawMapKeys) : [];
 
-              if (Array.isArray(parsedMapKeys)) {
-                const remainingMapKeys = parsedMapKeys.filter(
-                  (key): key is string =>
-                    typeof key === 'string' && !manualKeys.includes(key),
-                );
-                await AsyncStorage.setItem(
-                  MAP_NEW_RECORD_KEYS_STORAGE_KEY,
-                  JSON.stringify(remainingMapKeys),
-                );
+                if (Array.isArray(parsedMapKeys)) {
+                  const remainingMapKeys = parsedMapKeys.filter(
+                    (key): key is string =>
+                      typeof key === 'string' && !manualKeys.includes(key),
+                  );
+                  await AsyncStorage.setItem(
+                    MAP_NEW_RECORD_KEYS_STORAGE_KEY,
+                    JSON.stringify(remainingMapKeys),
+                  );
+                }
               }
+            } catch (error) {
+              console.warn('No se pudieron limpiar todas las marcas manuales del mapa:', error);
             }
-          } catch (error) {
-            console.warn('No se pudieron limpiar todas las marcas manuales del mapa:', error);
-          }
 
-          await AsyncStorage.removeItem(ALL_DETECTIONS_STORAGE_KEY);
-          await AsyncStorage.removeItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
-          await AsyncStorage.removeItem(HOME_RECORDS_STORAGE_KEY);
-          setScannedPlates([]);
-          Alert.alert('Completado', 'Registros OCR eliminados.');
+            await AsyncStorage.removeItem(ALL_DETECTIONS_STORAGE_KEY);
+            await AsyncStorage.removeItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
+            await AsyncStorage.removeItem(HOME_RECORDS_STORAGE_KEY);
+            setScannedPlates([]);
+            showDialog({
+              title: 'Completado',
+              message: 'Registros OCR eliminados.',
+              type: "success",
+            });
+          },
         },
-      },
-    ]);
+      ],
+    });
   };
 
   const handleDeleteOCRRecord = (item: ScannedPlate) => {
-    Alert.alert(
-      'Eliminar registro',
-      `¿Eliminar la detección de ${item.plate} del ${item.date} a las ${item.time}?`,
-      [
+    showDialog({
+      title: 'Eliminar registro',
+      message: `¿Eliminar la detección de ${item.plate} del ${item.date} a las ${item.time}?`,
+      type: "confirm",
+      buttons: [
         { text: 'Cancelar', style: 'cancel' },
         {
           text: 'Eliminar',
@@ -770,7 +824,11 @@ export default function RegistrosScreen() {
               const platesFile = getPlatesFile();
 
               if (!(await platesFile.info()).exists) {
-                Alert.alert('Error', 'No se encontró el archivo de registros.');
+                showDialog({
+                  title: 'Error',
+                  message: 'No se encontró el archivo de registros.',
+                  type: "error",
+                });
                 return;
               }
 
@@ -806,10 +864,11 @@ export default function RegistrosScreen() {
               });
 
               if (targetIndex === -1) {
-                Alert.alert(
-                  'Error',
-                  'No se encontró exactamente ese registro en el archivo de historial.',
-                );
+                showDialog({
+                  title: 'Error',
+                  message: 'No se encontró exactamente ese registro en el archivo de historial.',
+                  type: "error",
+                });
                 return;
               }
 
@@ -998,25 +1057,34 @@ export default function RegistrosScreen() {
               // Recargar el historial desde el CSV.
               await loadScannedPlates();
 
-              Alert.alert('Completado', 'Registro eliminado correctamente.');
+              showDialog({
+                title: 'Completado',
+                message: 'Registro eliminado correctamente.',
+                type: "success",
+              });
             } catch (error) {
               console.error('Error deleting OCR record:', error);
-              Alert.alert(
-                'Error',
-                'No se pudo eliminar el registro. No se han realizado más cambios.',
-              );
+              showDialog({
+                title: 'Error',
+                message: 'No se pudo eliminar el registro. No se han realizado más cambios.',
+                type: "error",
+              });
             }
           },
         },
       ],
-    );
+    });
   };
 
   const handleExportRecords = async () => {
     try {
       const platesFile = getPlatesFile();
       if (!(await platesFile.info()).exists) {
-        Alert.alert('Exportar registros', 'No hay registros para exportar.');
+        showDialog({
+          title: 'Exportar registros',
+          message: 'No hay registros para exportar.',
+          type: "info",
+        });
         return;
       }
 
@@ -1024,7 +1092,11 @@ export default function RegistrosScreen() {
       const exportLines = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
         .split('\n').filter((line) => line.trim() !== '');
       if (exportLines.length <= 1) {
-        Alert.alert('Exportar registros', 'No hay registros para exportar.');
+        showDialog({
+          title: 'Exportar registros',
+          message: 'No hay registros para exportar.',
+          type: "info",
+        });
         return;
       }
       const exportStates = normalizeHomeRecordStates(
@@ -1034,7 +1106,11 @@ export default function RegistrosScreen() {
       const exportContent = appendHomeColumnToCsv(content, exportStates);
 
       if (!(await Sharing.isAvailableAsync())) {
-        Alert.alert('Exportar registros', 'La función de compartir no está disponible en este dispositivo.');
+        showDialog({
+          title: 'Exportar registros',
+          message: 'La función de compartir no está disponible en este dispositivo.',
+          type: "warning",
+        });
         return;
       }
 
@@ -1057,7 +1133,11 @@ export default function RegistrosScreen() {
       });
     } catch (error) {
       console.error('Error exporting OCR records:', error);
-      Alert.alert('Exportar registros', 'No se pudieron exportar los registros.');
+      showDialog({
+        title: 'Exportar registros',
+        message: 'No se pudieron exportar los registros.',
+        type: "error",
+      });
     }
   };
 
@@ -1258,6 +1338,7 @@ export default function RegistrosScreen() {
             </View>
           </ScrollView>
         </KeyboardAvoidingView>
+        <AppDialogOverlay dialog={dialog} onClose={closeDialog} />
       </Modal>
     </ScreenContainer>
   );

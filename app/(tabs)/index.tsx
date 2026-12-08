@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, AppState, AppStateStatus, DeviceEventEmitter, Image, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { AppState, AppStateStatus, DeviceEventEmitter, Image, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 import { Camera, CameraView } from 'expo-camera';
 import { File, Paths } from 'expo-file-system';
@@ -13,6 +13,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 
 import { ScreenContainer } from '@/components/screen-container';
+import { useAppDialog } from '@/hooks/use-app-dialog';
 import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
 import { extractSpanishPlateFromOcr } from '@/lib/license-plate-ocr';
 import { playSound } from '@/lib/utils/audio';
@@ -154,6 +155,7 @@ function isFreshAccurateLocation(location: Location.LocationObject | null): loca
 }
 
 export default function HomeScreen() {
+  const { showDialog } = useAppDialog();
   const [scannedPlates, setScannedPlates] = useState<ScannedPlateItem[]>([]);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
@@ -952,10 +954,11 @@ console.error('Error during scan:', error);
       }
 
       if (permission.status !== 'granted') {
-        Alert.alert(
-          'Permiso de cámara',
-          'Es necesario permitir el acceso a la cámara para escanear matrículas.',
-        );
+        showDialog({
+          title: 'Permiso de cámara',
+          message: 'Es necesario permitir el acceso a la cámara para escanear matrículas.',
+          type: "warning",
+        });
         return;
       }
 
@@ -965,10 +968,11 @@ console.error('Error during scan:', error);
       }
     } catch (error) {
       console.error('Error activando la cámara:', error);
-      Alert.alert(
-        'Cámara',
-        'No se pudo activar la cámara. Comprueba los permisos del dispositivo.',
-      );
+      showDialog({
+        title: 'Cámara',
+        message: 'No se pudo activar la cámara. Comprueba los permisos del dispositivo.',
+        type: "error",
+      });
     } finally {
       cameraActivationInProgressRef.current = false;
     }
