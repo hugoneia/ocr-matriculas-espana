@@ -9,7 +9,6 @@ import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
-  Alert,
   FlatList,
   Pressable,
   StyleSheet,
@@ -21,6 +20,7 @@ import {
 import { useFocusEffect } from "expo-router";
 
 import { ScreenContainer } from "@/components/screen-container";
+import { useAppDialog } from "@/hooks/use-app-dialog";
 import { MaterialIcons } from "@expo/vector-icons";
 
 type Coordinate = {
@@ -162,6 +162,7 @@ function buildUpdatedLine(
 }
 
 export default function MapaScreen() {
+  const { showDialog } = useAppDialog();
   const mapRef = useRef<MapView | null>(null);
 
   const [records, setRecords] = useState<CsvRecord[]>([]);
@@ -255,7 +256,11 @@ export default function MapaScreen() {
       }
     } catch (error) {
       console.error("Error cargando registros para el mapa:", error);
-      Alert.alert("Mapa", "No se pudieron cargar los registros del CSV.");
+      showDialog({
+        title: "Mapa",
+        message: "No se pudieron cargar los registros del CSV.",
+        type: "error",
+      });
       setRecords([]);
     } finally {
       setLoaded(true);
@@ -576,16 +581,21 @@ export default function MapaScreen() {
 
       await loadRecords();
 
-      Alert.alert("Mapa", "Ubicación guardada correctamente.");
+      showDialog({
+        title: "Mapa",
+        message: "Ubicación guardada correctamente.",
+        type: "success",
+      });
     } catch (error) {
       console.error("Error guardando ubicación:", error);
 
-      Alert.alert(
-        "Mapa",
-        error instanceof Error
+      showDialog({
+        title: "Mapa",
+        message: error instanceof Error
           ? error.message
-          : "No se pudo guardar la ubicación."
-      );
+          : "No se pudo guardar la ubicación.",
+        type: "error",
+      });
     } finally {
       setSaving(false);
     }

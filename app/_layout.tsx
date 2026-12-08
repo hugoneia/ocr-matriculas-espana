@@ -1,7 +1,7 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack } from "expo-router";
-import { Alert, DeviceEventEmitter } from "react-native";
+import { DeviceEventEmitter } from "react-native";
 import { useShareIntentContext } from "expo-share-intent";
 
 import { ShareIntentProvider } from "expo-share-intent";
@@ -23,6 +23,8 @@ import type { EdgeInsets, Metrics, Rect } from "react-native-safe-area-context";
 import { trpc, createTRPCClient } from "@/lib/trpc";
 import { initManusRuntime, subscribeSafeAreaInsets } from "@/lib/_core/manus-runtime";
 import { getImportedPlates, importPlatesCSV } from "@/utils/import-plates-csv";
+import { AppDialogProvider, useAppDialog } from "@/hooks/use-app-dialog";
+import { AppDialogOverlay } from "@/components/app-dialog-overlay";
 
 const DEFAULT_WEB_INSETS: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 const DEFAULT_WEB_FRAME: Rect = { x: 0, y: 0, width: 0, height: 0 };
@@ -33,6 +35,7 @@ export const unstable_settings = {
 
 function RootLayoutContent() {
   const { isReady, hasShareIntent, shareIntent, resetShareIntent } = useShareIntentContext();
+  const { dialog, showDialog, closeDialog } = useAppDialog();
   const processedListShareRef = useRef<string | null>(null);
   useEffect(() => {
     if (!hasShareIntent) {
@@ -61,12 +64,13 @@ function RootLayoutContent() {
         const currentPlates = await getImportedPlates();
         const hasExistingPlates = Object.keys(currentPlates).length > 0;
 
-        Alert.alert(
-          "CSV recibido",
-          hasExistingPlates
+        showDialog({
+          title: "CSV recibido",
+          message: hasExistingPlates
             ? "El archivo contiene una lista de matrículas. Si continúas, sustituirá la lista de cotejo actual. ¿Deseas reemplazarla?"
             : "Se ha recibido una lista de matrículas. ¿Deseas importarla?",
-          [
+          type: "confirm",
+          buttons: [
             {
               text: "Cancelar",
               style: "cancel",
@@ -83,25 +87,34 @@ function RootLayoutContent() {
 
                   if (result) {
                     DeviceEventEmitter.emit("imported-plates-updated");
-                    Alert.alert(
-                      "Éxito",
-                      `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
-                    );
+                    showDialog({
+                      title: "Éxito",
+                      message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
+                      type: "success",
+                    });
                   }
                 } catch (error) {
                   console.error("Error importing CSV:", error);
-                  Alert.alert("Error", "No se pudo importar el archivo CSV.");
+                  showDialog({
+                    title: "Error",
+                    message: "No se pudo importar el archivo CSV.",
+                    type: "error",
+                  });
                 } finally {
                   resetShareIntent();
                 }
               },
             },
           ],
-          { cancelable: false },
-        );
+          cancelable: false,
+        });
       } catch (error) {
         console.error("Error checking imported plates:", error);
-        Alert.alert("Error", "No se pudo comprobar la lista de matrículas.");
+        showDialog({
+          title: "Error",
+          message: "No se pudo comprobar la lista de matrículas.",
+          type: "error",
+        });
         resetShareIntent();
       }
     })();
@@ -110,6 +123,7 @@ function RootLayoutContent() {
     hasShareIntent,
     shareIntent.files,
     resetShareIntent,
+    showDialog,
   ]);
   const initialInsets = initialWindowMetrics?.insets ?? DEFAULT_WEB_INSETS;
   const initialFrame = initialWindowMetrics?.frame ?? DEFAULT_WEB_FRAME;
@@ -172,6 +186,7 @@ function RootLayoutContent() {
             <Stack.Screen name="(tabs)" />
             <Stack.Screen name="oauth/callback" />
           </Stack>
+          <AppDialogOverlay dialog={dialog} onClose={closeDialog} />
           <StatusBar style="auto" />
         </QueryClientProvider>
       </trpc.Provider>
@@ -205,7 +220,9 @@ function RootLayoutContent() {
 export default function RootLayout() {
   return (
     <ShareIntentProvider options={{ resetOnBackground: false }}>
-      <RootLayoutContent />
+      <AppDialogProvider>
+        <RootLayoutContent />
+      </AppDialogProvider>
     </ShareIntentProvider>
   );
 }
