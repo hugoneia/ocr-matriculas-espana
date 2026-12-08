@@ -15,6 +15,7 @@ import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { ScreenContainer } from '@/components/screen-container';
 import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
 import { extractSpanishPlateFromOcr } from '@/lib/license-plate-ocr';
+import { playSound } from '@/lib/utils/audio';
 
 const IMPORTED_PLATES_STORAGE_KEY = 'imported_plates';
 const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
@@ -218,6 +219,13 @@ const toastId = `${Date.now()}-custom`;
 setCustomToast({ id: toastId, message });
     const duration = Math.round(scannerSettingsRef.current.customToastDurationSeconds * 1_000);
 customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration);
+};
+
+// Sonido de alerta de detección: solo suena con el toast warning de
+// "está en el registro" o con un toast personalizado de regla de
+// notificación. Ningún otro toast ni el obturador de la cámara suenan.
+const playAlertSound = () => {
+  void playSound(require('@/assets/sounds/alert.mp3'));
 };
 
   const persistZoomIndex = async (index: number) => {
@@ -685,6 +693,7 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
         base64: false,
         exif: false,
         skipProcessing: true,
+        shutterSound: false,
       });
 
 if (!photo.uri) {
@@ -719,7 +728,10 @@ return;
 
       if (!(detectedPlate in importedPlatesRef.current)) {
         showStandardToast(`${detectedPlate} sin registro`, 'success');
-        if (hasCustomAlert) showCustomAlert();
+        if (hasCustomAlert) {
+          showCustomAlert();
+          playAlertSound();
+        }
         return;
       }
 
@@ -737,6 +749,7 @@ const location = await getRegistrationLocation();
       const customMessage = hasCustomAlert ? `🔔 ${rule?.message}` : null;
 
       showStandardToast(standardMessage, 'warning');
+      playAlertSound();
 
       if (hasCustomAlert) {
         showCustomToast(customMessage!);
