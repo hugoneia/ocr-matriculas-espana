@@ -1264,9 +1264,12 @@ export default function RegistrosScreen() {
                   manualPlate.trim().length > 0 &&
                   !/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(manualPlate.trim().toUpperCase())
                     ? styles.textInputInvalid
-                    : manualPlate.trim().length > 0
-                      ? styles.textInputValid
-                      : null,
+                    : manualPlate.trim().length > 0 &&
+                        manualPlate.trim().toUpperCase() in importedPlates
+                      ? styles.textInputInRegistry
+                      : manualPlate.trim().length > 0
+                        ? styles.textInputValid
+                        : null,
                 ]}
                 value={manualPlate}
                 onChangeText={(value) => setManualPlate(value.toUpperCase())}
@@ -1376,6 +1379,7 @@ const styles = StyleSheet.create({
   textInput: { borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: '#F9FAFB', color: '#007AFF' },
   textInputValid: { borderColor: '#34C759' },
   textInputInvalid: { borderColor: '#FF3B30' },
+  textInputInRegistry: { borderColor: '#FF9500' },
   validationErrorText: { color: '#FF3B30', fontSize: 13, marginTop: -10, marginBottom: 12 },
   validationWarningText: { color: '#FF9500', fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 12 },
   modalHelpText: { color: '#687076', fontSize: 12, marginTop: -10, marginBottom: 12 },
