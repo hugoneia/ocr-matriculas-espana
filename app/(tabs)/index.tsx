@@ -12,7 +12,6 @@ import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import Animated, { cancelAnimation, interpolateColor, useAnimatedStyle, useSharedValue, withSequence, withTiming } from 'react-native-reanimated';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { useAppDialog } from '@/hooks/use-app-dialog';
@@ -180,6 +179,7 @@ export default function HomeScreen() {
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('checking');
   const [scanMode, setScanMode] = useState<ScanMode>('manual');
   const [isLandscape, setIsLandscape] = useState(false);
+  const [scanFlash, setScanFlash] = useState(false);
   const [isScreenFocused, setIsScreenFocused] = useState(false);
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [scannerSettings, setScannerSettings] = useState<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
@@ -202,6 +202,7 @@ export default function HomeScreen() {
   const manualGpsCoordinatesRef = useRef<ManualGpsCoordinate | null>(null);
   const standardToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const customToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanFlashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const zoomIndexRef = useRef(0);
   const appState = useRef(AppState.currentState);
   const importedPlatesRef = useRef<ImportedPlateStore>({});
@@ -219,28 +220,14 @@ const videoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recentDetectionAtRef = useRef<Map<string, number>>(new Map());
 const scannerSettingsRef = useRef<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
 
-// Flash local "ESCANEANDO" en vídeo (Reanimated, sin re-render ni setState):
+// Flash local "ESCANEANDO" en vídeo (estado de React, sin Reanimated):
 // texto estático entre disparos; en cada foto la píldora pasa de rojo a
 // blanco y vuelve (fondo rojo -> blanco, texto y punto blanco -> rojo),
 // para que el texto siga legible durante el flash. Las duraciones salen
 // del intervalo de vídeo de Ajustes: 0,5 s -> 60+60 ms, 1 s -> 75+75 ms,
-// 2 s -> 100+100 ms; siempre <0,5 s y < intervalo.
-const scanFlashProgress = useSharedValue(0);
-const scanFlashContainerStyle = useAnimatedStyle(() => ({
-  backgroundColor: interpolateColor(
-    scanFlashProgress.value,
-    [0, 1],
-    ['rgba(255, 59, 48, 0.9)', 'rgba(255, 255, 255, 0.95)'],
-  ),
-}));
-const scanFlashDotStyle = useAnimatedStyle(() => ({
-  backgroundColor: interpolateColor(scanFlashProgress.value, [0, 1], ['#FFFFFF', '#FF3B30']),
-}));
-const scanFlashTextStyle = useAnimatedStyle(() => ({
-  color: interpolateColor(scanFlashProgress.value, [0, 1], ['#FFFFFF', '#FF3B30']),
-}));
-
-const triggerScanBlink = () => {
+// 2 s -> 100+100 ms; siempre <0,5 s y < intervalo. El flash es un cambio
+// de estado normal y garantizado que se renderiza, sin worklets.
+const triggerScanFlash = () => {
   const intervalSeconds = scannerSettingsRef.current.videoIntervalSeconds;
   const intervalMs = intervalSeconds * 1_000;
   // 0,5 s -> 60 ms, 1 s -> 75 ms, 2 s -> 100 ms por tramo (tope); nunca
@@ -248,16 +235,15 @@ const triggerScanBlink = () => {
   // y menor que el intervalo configurado.
   const stepMs = intervalSeconds <= 0.5 ? 60 : intervalSeconds <= 1 ? 75 : 100;
   const halfMs = Math.min(stepMs, Math.floor(intervalMs * 0.2));
-  cancelAnimation(scanFlashProgress);
-  scanFlashProgress.value = withSequence(
-    withTiming(1, { duration: halfMs }),
-    withTiming(0, { duration: halfMs }),
-  );
+  if (scanFlashTimeoutRef.current) clearTimeout(scanFlashTimeoutRef.current);
+  setScanFlash(true);
+  scanFlashTimeoutRef.current = setTimeout(() => setScanFlash(false), halfMs * 2);
 };
 
-const resetScanBlink = () => {
-  cancelAnimation(scanFlashProgress);
-  scanFlashProgress.value = 0;
+const resetScanFlash = () => {
+  if (scanFlashTimeoutRef.current) clearTimeout(scanFlashTimeoutRef.current);
+  scanFlashTimeoutRef.current = null;
+  setScanFlash(false);
 };
 
 const showStandardToast = (message: string, type: StandardToastType) => {
@@ -768,8 +754,8 @@ return;
 }
 
       // Vídeo: flash local en la píldora "ESCANEANDO" en cada foto. Fire-and-forget:
-      // asignar el SharedValue es síncrono, sin await, sin setState ni re-render.
-      if (automatic && scanModeRef.current === 'video') triggerScanBlink();
+      // setState + temporizador, sin await y sin bloquear la detección.
+      if (automatic && scanModeRef.current === 'video') triggerScanFlash();
 
       const result = await TextRecognition.recognize(photo.uri);
       if (!isAppActiveRef.current || !isScreenFocusedRef.current || (automatic && scanModeRef.current !== 'video')) return;
@@ -960,6 +946,11 @@ console.error('Error during scan:', error);
     scannerSettingsRef.current = scannerSettings;
   }, [scannerSettings]);
 
+  // Limpieza del temporizador del flash "ESCANEANDO" al desmontar el componente.
+  useEffect(() => () => {
+    if (scanFlashTimeoutRef.current) clearTimeout(scanFlashTimeoutRef.current);
+  }, []);
+
   useFocusEffect(
     useCallback(() => {
       isScreenFocusedRef.current = true;
@@ -1023,7 +1014,7 @@ console.error('Error during scan:', error);
     return () => {
       if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
       videoIntervalRef.current = null;
-      resetScanBlink(); // salir de vídeo / cambio de intervalo: píldora a rojo/blanco normal
+      resetScanFlash(); // salir de vídeo / cambio de intervalo: píldora a rojo/blanco normal
     };
   }, [scanMode, isScreenFocused, isAppActive, cameraReady, scannerSettings.videoIntervalSeconds]);
 
@@ -1115,7 +1106,7 @@ console.error('Error during scan:', error);
       beginVideoVolumeSession(); // pulsar el selector de vídeo: subir el volumen
     } else {
       endVideoVolumeSession(); // volver a manual: restaurar el volumen
-      resetScanBlink(); // en manual la píldora no se renderiza; dejarla en rojo/blanco normal
+      resetScanFlash(); // en manual la píldora no se renderiza; dejarla en rojo/blanco normal
     }
   };
 
@@ -1218,10 +1209,15 @@ console.error('Error during scan:', error);
                 <Text style={styles.scanButtonText}>Escanear</Text>
               </TouchableOpacity>
             ) : (
-              <Animated.View style={[styles.videoScanningStatus, scanFlashContainerStyle]}>
-                <Animated.View style={[styles.videoDot, scanFlashDotStyle]} />
-                <Animated.Text style={[styles.videoScanningText, scanFlashTextStyle]}>ESCANEANDO</Animated.Text>
-              </Animated.View>
+              <View
+                style={[
+                  styles.videoScanningStatus,
+                  scanFlash && { backgroundColor: 'rgba(255, 255, 255, 0.95)' },
+                ]}
+              >
+                <View style={[styles.videoDot, scanFlash && { backgroundColor: '#FF3B30' }]} />
+                <Text style={[styles.videoScanningText, scanFlash && { color: '#FF3B30' }]}>ESCANEANDO</Text>
+              </View>
             )}
 
             <TouchableOpacity onPress={handleZoomPreset} style={styles.zoomButtonRight}>
@@ -1429,8 +1425,8 @@ const styles = StyleSheet.create({
   },
   overlayContainer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent' },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
-  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 5 },
-  focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 5 },
+  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
+  focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
   statusBadges: { position: 'absolute', top: 14, left: 16, flexDirection: 'row', alignItems: 'center', gap: 8, zIndex: 100 },
   gpsBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 6, paddingHorizontal: 9, borderWidth: 1, borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.65)' },
   gpsBadgeText: { fontSize: 12, fontWeight: '700' },
