@@ -12,7 +12,7 @@ import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withSequence, withTiming } from 'react-native-reanimated';
+import Animated, { cancelAnimation, interpolateColor, useAnimatedStyle, useSharedValue, withSequence, withTiming } from 'react-native-reanimated';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { useAppDialog } from '@/hooks/use-app-dialog';
@@ -219,25 +219,45 @@ const videoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recentDetectionAtRef = useRef<Map<string, number>>(new Map());
 const scannerSettingsRef = useRef<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
 
-// Parpadeo "ESCANEANDO" en vídeo (Reanimated, sin re-render ni setState):
-// toda la píldora (punto + texto) 1 -> 0.15 -> 1 en cada foto de vídeo.
-const scanBlinkOpacity = useSharedValue(1);
-const scanBlinkStyle = useAnimatedStyle(() => ({ opacity: scanBlinkOpacity.value }));
+// Flash local "ESCANEANDO" en vídeo (Reanimated, sin re-render ni setState):
+// texto estático entre disparos; en cada foto la píldora pasa de rojo a
+// blanco y vuelve (fondo rojo -> blanco, texto y punto blanco -> rojo),
+// para que el texto siga legible durante el flash. Las duraciones salen
+// del intervalo de vídeo de Ajustes: 0,5 s -> 60+60 ms, 1 s -> 75+75 ms,
+// 2 s -> 100+100 ms; siempre <0,5 s y < intervalo.
+const scanFlashProgress = useSharedValue(0);
+const scanFlashContainerStyle = useAnimatedStyle(() => ({
+  backgroundColor: interpolateColor(
+    scanFlashProgress.value,
+    [0, 1],
+    ['rgba(255, 59, 48, 0.9)', 'rgba(255, 255, 255, 0.95)'],
+  ),
+}));
+const scanFlashDotStyle = useAnimatedStyle(() => ({
+  backgroundColor: interpolateColor(scanFlashProgress.value, [0, 1], ['#FFFFFF', '#FF3B30']),
+}));
+const scanFlashTextStyle = useAnimatedStyle(() => ({
+  color: interpolateColor(scanFlashProgress.value, [0, 1], ['#FFFFFF', '#FF3B30']),
+}));
 
 const triggerScanBlink = () => {
-  const intervalMs = scannerSettingsRef.current.videoIntervalSeconds * 1_000;
-  const fadeOutMs = Math.min(200, intervalMs * 0.3);
-  const fadeInMs = Math.min(300, intervalMs * 0.45);
-  cancelAnimation(scanBlinkOpacity);
-  scanBlinkOpacity.value = withSequence(
-    withTiming(0.15, { duration: fadeOutMs }),
-    withTiming(1, { duration: fadeInMs }),
+  const intervalSeconds = scannerSettingsRef.current.videoIntervalSeconds;
+  const intervalMs = intervalSeconds * 1_000;
+  // 0,5 s -> 60 ms, 1 s -> 75 ms, 2 s -> 100 ms por tramo (tope); nunca
+  // más del 20 % del intervalo por tramo, así el flash total es <0,5 s
+  // y menor que el intervalo configurado.
+  const stepMs = intervalSeconds <= 0.5 ? 60 : intervalSeconds <= 1 ? 75 : 100;
+  const halfMs = Math.min(stepMs, Math.floor(intervalMs * 0.2));
+  cancelAnimation(scanFlashProgress);
+  scanFlashProgress.value = withSequence(
+    withTiming(1, { duration: halfMs }),
+    withTiming(0, { duration: halfMs }),
   );
 };
 
 const resetScanBlink = () => {
-  cancelAnimation(scanBlinkOpacity);
-  scanBlinkOpacity.value = 1;
+  cancelAnimation(scanFlashProgress);
+  scanFlashProgress.value = 0;
 };
 
 const showStandardToast = (message: string, type: StandardToastType) => {
@@ -747,7 +767,7 @@ if (!photo.uri) {
 return;
 }
 
-      // Vídeo: parpadear la píldora "ESCANEANDO" en cada foto. Fire-and-forget:
+      // Vídeo: flash local en la píldora "ESCANEANDO" en cada foto. Fire-and-forget:
       // asignar el SharedValue es síncrono, sin await, sin setState ni re-render.
       if (automatic && scanModeRef.current === 'video') triggerScanBlink();
 
@@ -1003,7 +1023,7 @@ console.error('Error during scan:', error);
     return () => {
       if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
       videoIntervalRef.current = null;
-      resetScanBlink(); // salir de vídeo / cambio de intervalo: píldora a opacidad 1
+      resetScanBlink(); // salir de vídeo / cambio de intervalo: píldora a rojo/blanco normal
     };
   }, [scanMode, isScreenFocused, isAppActive, cameraReady, scannerSettings.videoIntervalSeconds]);
 
@@ -1095,7 +1115,7 @@ console.error('Error during scan:', error);
       beginVideoVolumeSession(); // pulsar el selector de vídeo: subir el volumen
     } else {
       endVideoVolumeSession(); // volver a manual: restaurar el volumen
-      resetScanBlink(); // en manual la píldora no se renderiza; dejarla a opacidad 1
+      resetScanBlink(); // en manual la píldora no se renderiza; dejarla en rojo/blanco normal
     }
   };
 
@@ -1198,9 +1218,9 @@ console.error('Error during scan:', error);
                 <Text style={styles.scanButtonText}>Escanear</Text>
               </TouchableOpacity>
             ) : (
-              <Animated.View style={[styles.videoScanningStatus, scanBlinkStyle]}>
-                <View style={styles.videoDot} />
-                <Text style={styles.videoScanningText}>ESCANEANDO</Text>
+              <Animated.View style={[styles.videoScanningStatus, scanFlashContainerStyle]}>
+                <Animated.View style={[styles.videoDot, scanFlashDotStyle]} />
+                <Animated.Text style={[styles.videoScanningText, scanFlashTextStyle]}>ESCANEANDO</Animated.Text>
               </Animated.View>
             )}
 
