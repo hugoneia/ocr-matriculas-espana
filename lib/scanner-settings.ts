@@ -19,7 +19,8 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
 };
 
 function toValidSeconds(value: unknown, fallback: number) {
-  const numberValue = typeof value === 'number' ? value : Number(value);
+  // Acepta la coma decimal española ("0,5") además del punto.
+  const numberValue = typeof value === 'number' ? value : Number(typeof value === 'string' ? value.replace(',', '.') : value);
   return Number.isFinite(numberValue) && numberValue > 0 && numberValue <= 3_600 ? numberValue : fallback;
 }
 

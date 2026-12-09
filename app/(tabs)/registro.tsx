@@ -18,6 +18,7 @@ const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
 const GLOBAL_NOTIFICATIONS_KEY = 'global_notifications_active';
 const SAVE_DETECTION_IMAGE_STORAGE_KEY = 'save_detection_image';
 const BYPASS_REGISTRATIONS_STORAGE_KEY = 'bypass_registrations';
+const DETECTION_SOUND_STORAGE_KEY = 'detection_sound_enabled';
 const MANUAL_GPS_ENABLED_STORAGE_KEY = 'manual_gps_enabled';
 const MANUAL_GPS_COORDINATES_STORAGE_KEY = 'manual_gps_coordinates';
 const SPECIAL_ALERT_PLACEHOLDER = '¡Matrícula especial detectada!';
@@ -54,6 +55,7 @@ export default function AjustesScreen() {
   const [globalNotificationsActive, setGlobalNotificationsActive] = useState(true);
   const [saveDetectionImageEnabled, setSaveDetectionImageEnabled] = useState(false);
   const [bypassRegistrationsEnabled, setBypassRegistrationsEnabled] = useState(false);
+  const [detectionSoundEnabled, setDetectionSoundEnabled] = useState(false); // APAGADO por defecto
   const [manualGpsEnabled, setManualGpsEnabled] = useState(false);
   const [manualGpsCoordinates, setManualGpsCoordinates] = useState('');
   const settingsScrollViewRef = useRef<ScrollView | null>(null);
@@ -71,6 +73,7 @@ export default function AjustesScreen() {
       void loadTimeSettings();
       void loadSaveDetectionImageSetting();
       void loadBypassRegistrationsSetting();
+      void loadDetectionSoundSetting();
       void loadManualGpsSetting();
     }, []),
   );
@@ -103,6 +106,15 @@ export default function AjustesScreen() {
       setBypassRegistrationsEnabled(stored === 'true');
     } catch (error) {
       console.error('Error loading bypass registrations setting:', error);
+    }
+  };
+
+  const loadDetectionSoundSetting = async () => {
+    try {
+      const stored = await AsyncStorage.getItem(DETECTION_SOUND_STORAGE_KEY);
+      setDetectionSoundEnabled(stored === 'true'); // null → false: apagado por defecto, persistente
+    } catch (error) {
+      console.error('Error loading detection sound setting:', error);
     }
   };
 
@@ -355,6 +367,20 @@ export default function AjustesScreen() {
       setBypassRegistrationsEnabled(value);
     } catch (error) {
       console.error('Error saving bypass registrations setting:', error);
+      showDialog({
+        title: 'Error',
+        message: 'No se pudo guardar el ajuste.',
+        type: "error",
+      });
+    }
+  };
+
+  const handleToggleDetectionSound = async (value: boolean) => {
+    try {
+      await AsyncStorage.setItem(DETECTION_SOUND_STORAGE_KEY, String(value));
+      setDetectionSoundEnabled(value);
+    } catch (error) {
+      console.error('Error saving detection sound setting:', error);
       showDialog({
         title: 'Error',
         message: 'No se pudo guardar el ajuste.',
@@ -737,6 +763,14 @@ export default function AjustesScreen() {
             <Switch
               value={bypassRegistrationsEnabled}
               onValueChange={(value) => void handleToggleBypassRegistrations(value)}
+            />
+          </View>
+
+          <View style={styles.globalToggleRow}>
+            <Text style={styles.globalToggleLabel}>Sonido detecciones</Text>
+            <Switch
+              value={detectionSoundEnabled}
+              onValueChange={(value) => void handleToggleDetectionSound(value)}
             />
           </View>
         </View>
