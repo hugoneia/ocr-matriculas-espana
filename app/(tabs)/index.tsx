@@ -6,6 +6,7 @@ import { File, Paths } from 'expo-file-system';
 import TextRecognition from '@react-native-ml-kit/text-recognition';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
+import { DeviceMotion } from 'expo-sensors';
 import * as MediaLibrary from 'expo-media-library';
 import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
@@ -16,13 +17,21 @@ import { ScreenContainer } from '@/components/screen-container';
 import { useAppDialog } from '@/hooks/use-app-dialog';
 import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
 import { extractSpanishPlateFromOcr } from '@/lib/license-plate-ocr';
-import { playSound } from '@/lib/utils/audio';
+import {
+  beginVideoVolumeSession,
+  endVideoVolumeSession,
+  ensureDetectionVolumeBoosted,
+  playDetectionSound,
+  scheduleDetectionVolumeRestore,
+  setDetectionSoundEnabled,
+} from '@/lib/detection-sound';
 
 const IMPORTED_PLATES_STORAGE_KEY = 'imported_plates';
 const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
 const GLOBAL_NOTIFICATIONS_KEY = 'global_notifications_active';
 const SAVE_DETECTION_IMAGE_STORAGE_KEY = 'save_detection_image';
 const BYPASS_REGISTRATIONS_STORAGE_KEY = 'bypass_registrations';
+const DETECTION_SOUND_STORAGE_KEY = 'detection_sound_enabled';
 const MANUAL_GPS_ENABLED_STORAGE_KEY = 'manual_gps_enabled';
 const MANUAL_GPS_COORDINATES_STORAGE_KEY = 'manual_gps_coordinates';
 const ALL_DETECTIONS_STORAGE_KEY = 'all_scanned_plate_detections';
@@ -169,6 +178,7 @@ export default function HomeScreen() {
   const [isTorchOn, setIsTorchOn] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('checking');
   const [scanMode, setScanMode] = useState<ScanMode>('manual');
+  const [isLandscape, setIsLandscape] = useState(false);
   const [isScreenFocused, setIsScreenFocused] = useState(false);
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [scannerSettings, setScannerSettings] = useState<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
@@ -197,6 +207,7 @@ export default function HomeScreen() {
   const notificationRulesRef = useRef<Record<string, NotificationRule>>({});
   const globalNotificationsRef = useRef(true);
   const scanModeRef = useRef<ScanMode>('manual');
+  const isLandscapeRef = useRef(false);
   const isScreenFocusedRef = useRef(false);
   const isAppActiveRef = useRef(AppState.currentState === 'active');
   const isProcessingRef = useRef(false);
@@ -221,13 +232,6 @@ const toastId = `${Date.now()}-custom`;
 setCustomToast({ id: toastId, message });
     const duration = Math.round(scannerSettingsRef.current.customToastDurationSeconds * 1_000);
 customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration);
-};
-
-// Sonido de alerta de detección: solo suena con el toast warning de
-// "está en el registro" o con un toast personalizado de regla de
-// notificación. Ningún otro toast ni el obturador de la cámara suenan.
-const playAlertSound = () => {
-  void playSound(require('@/assets/sounds/alert.mp3'));
 };
 
   const persistZoomIndex = async (index: number) => {
@@ -364,6 +368,11 @@ const playAlertSound = () => {
   };
 
   const getFreshLocationForRegistration = async () => {
+    // El watch ya mantiene la posición en caché: usarla directamente si
+    // sigue fresca, sin pagar 2 round-trips al bridge en cada detección.
+    const cached = latestLocationRef.current;
+    if (isFreshAccurateLocation(cached)) return cached;
+
     await refreshLocationService();
     const location = latestLocationRef.current;
     if (isFreshAccurateLocation(location)) return location;
@@ -408,6 +417,16 @@ const playAlertSound = () => {
       setBypassRegistrationsEnabled(enabled);
     } catch (error) {
       console.error('Error loading bypass registrations setting:', error);
+    }
+  };
+
+  const loadDetectionSoundSetting = async () => {
+    try {
+      const stored = await AsyncStorage.getItem(DETECTION_SOUND_STORAGE_KEY);
+      const enabled = stored === 'true';
+      setDetectionSoundEnabled(enabled);
+    } catch (error) {
+      console.error('Error loading detection sound setting:', error);
     }
   };
 
@@ -687,6 +706,9 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
 
   const processCurrentFrame = async (automatic: boolean) => {
     if (isProcessingRef.current || !isAppActiveRef.current || !cameraRef.current || !cameraReady) return;
+    // Manual (ESCANEAR): subir el volumen multimedia al empezar el escaneo.
+    // En vídeo ya está subido desde la entrada en ese modo.
+    if (!automatic) ensureDetectionVolumeBoosted();
 
     isProcessingRef.current = true;
     try {
@@ -732,7 +754,11 @@ return;
         showStandardToast(`${detectedPlate} sin registro`, 'success');
         if (hasCustomAlert) {
           showCustomAlert();
-          playAlertSound();
+          playDetectionSound('alert');
+        } else {
+          // Solo sin registro y sin alerta personalizada: la alerta
+          // (registro o personalizada) siempre tiene prioridad.
+          playDetectionSound('nodetect');
         }
         return;
       }
@@ -741,20 +767,22 @@ return;
       if (Platform.OS !== 'web') void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       setTimeout(() => setFrameColor('blue'), 500);
 
-const location = await getRegistrationLocation();
-
-      if (location && !bypassRegistrationsRef.current) {
-        await saveMatchedPlateWithLocation(detectedPlate, location);
-      }
-
+      // Toast y sonido ANTES del GPS y del CSV: el aviso no espera al I/O
+      // más lento. El guardado en registro sigue después, sin cambios.
       const standardMessage = `¡${detectedPlate} está en el registro!`;
       const customMessage = hasCustomAlert ? `🔔 ${rule?.message}` : null;
 
       showStandardToast(standardMessage, 'warning');
-      playAlertSound();
+      playDetectionSound('alert');
 
       if (hasCustomAlert) {
         showCustomToast(customMessage!);
+      }
+
+      const location = await getRegistrationLocation();
+
+      if (location && !bypassRegistrationsRef.current) {
+        await saveMatchedPlateWithLocation(detectedPlate, location);
       }
 
       void scheduleDetectionEvidence(
@@ -771,6 +799,10 @@ console.error('Error during scan:', error);
       if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) showStandardToast('No se detectó matrícula válida', 'error');
     } finally {
       isProcessingRef.current = false;
+      // Manual: restaurar el volumen tras el escaneo (con temporizador en
+      // segundo plano, sin esperar al audio). En vídeo el volumen se
+      // mantiene subido hasta salir de ese modo.
+      if (!automatic) scheduleDetectionVolumeRestore();
     }
   };
 
@@ -841,6 +873,7 @@ console.error('Error during scan:', error);
         void persistZoomIndex(zoomIndexRef.current);
         void pauseCameraPreview();
         stopLocationTracking();
+        endVideoVolumeSession(); // ir a segundo plano: restaurar el volumen
       }
 
       if (isReturningToActive) {
@@ -893,6 +926,7 @@ console.error('Error during scan:', error);
       void loadOperationalSettings();
       void loadSaveDetectionImageSetting();
       void loadBypassRegistrationsSetting();
+      void loadDetectionSoundSetting();
       void loadManualGpsSetting();
       void loadRecentDetections();
       void loadImportedPlates();
@@ -904,6 +938,7 @@ console.error('Error during scan:', error);
         setCameraEnabled(false);
         setCameraReady(false);
         setIsTorchOn(false);
+        endVideoVolumeSession(); // salir de Cámara: restaurar el volumen
       };
     }, []),
   );
@@ -915,7 +950,11 @@ console.error('Error during scan:', error);
     }
 
     void ensureLocationTracking();
-    const statusTimer = setInterval(() => void refreshLocationService(), 10_000);
+    // Solo revalidar si no hay suscripción o la posición ya no es fresca:
+    // con el watch activo y posición reciente no hay nada que comprobar.
+    const statusTimer = setInterval(() => {
+      if (!locationSubscriptionRef.current || !isFreshAccurateLocation(latestLocationRef.current)) void refreshLocationService();
+    }, 10_000);
     return () => {
       clearInterval(statusTimer);
       stopLocationTracking();
@@ -930,6 +969,7 @@ console.error('Error during scan:', error);
 
     if (scanMode !== 'video' || !isScreenFocused || !isAppActive || !cameraReady) return;
 
+    beginVideoVolumeSession(); // entrar en vídeo: subir el volumen y mantenerlo
     const scanFrame = () => void processCurrentFrame(true);
     scanFrame();
     videoIntervalRef.current = setInterval(scanFrame, scannerSettings.videoIntervalSeconds * 1_000);
@@ -939,6 +979,41 @@ console.error('Error during scan:', error);
       videoIntervalRef.current = null;
     };
   }, [scanMode, isScreenFocused, isAppActive, cameraReady, scannerSettings.videoIntervalSeconds]);
+
+  // Rotación solo del marco: la app sigue bloqueada en portrait
+  // (app.config.ts no cambia); el giro físico se detecta con el sensor
+  // DeviceMotion. Solo suscrito con Cámara enfocada y app activa.
+  useEffect(() => {
+    if (!isScreenFocused || !isAppActive || Platform.OS === 'web') return;
+    let subscription: ReturnType<typeof DeviceMotion.addListener> | null = null;
+    let cancelled = false;
+    void (async () => {
+      try {
+        if (!(await DeviceMotion.isAvailableAsync())) return;
+        if (cancelled) return;
+        DeviceMotion.setUpdateInterval(250); // >= 200 ms (límite Android 12+)
+        subscription = DeviceMotion.addListener(({ rotation }) => {
+          const gamma = rotation ? rotation.gamma : null;
+          if (typeof gamma !== 'number' || Number.isNaN(gamma)) return;
+          const absGammaDeg = Math.abs((gamma * 180) / Math.PI); // gamma viene en radianes
+          // Histéresis: entrar en apaisado a > 60°, salir a < 30° (sin parpadeo en el umbral)
+          if (!isLandscapeRef.current && absGammaDeg > 60) {
+            isLandscapeRef.current = true;
+            setIsLandscape(true);
+          } else if (isLandscapeRef.current && absGammaDeg < 30) {
+            isLandscapeRef.current = false;
+            setIsLandscape(false);
+          }
+        });
+      } catch (error) {
+        console.error('Error suscribiendo DeviceMotion:', error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+    };
+  }, [isScreenFocused, isAppActive]);
 
   const handleActivateCamera = async () => {
     if (cameraActivationInProgressRef.current) return;
@@ -988,7 +1063,12 @@ console.error('Error during scan:', error);
   const handleModeChange = (mode: ScanMode) => {
     setScanMode(mode);
     scanModeRef.current = mode;
-    if (mode === 'video') void ensureLocationTracking();
+    if (mode === 'video') {
+      void ensureLocationTracking();
+      beginVideoVolumeSession(); // pulsar el selector de vídeo: subir el volumen
+    } else {
+      endVideoVolumeSession(); // volver a manual: restaurar el volumen
+    }
   };
 
   const getStandardToastBackgroundColor = (type: StandardToastType) => {
@@ -1012,6 +1092,13 @@ console.error('Error during scan:', error);
 
   const gpsPresentation = getGpsPresentation();
 
+  // Marco en apaisado: en coordenadas de pantalla (siempre portrait) el
+  // marco pasa a ser alto para verse horizontal al girar el móvil: 70% del
+  // lado largo x 120 de alto, centrado en el centro de la pantalla.
+  const landscapeFrameHeight = Math.round(windowHeight * 0.7);
+  const landscapeFrameTop = (windowHeight - landscapeFrameHeight) / 2;
+  const landscapeFrameLeft = (windowWidth - 120) / 2;
+
   return (
     <ScreenContainer className="flex-1 p-0">
       {cameraEnabled && isScreenFocused && isAppActive && (
@@ -1024,13 +1111,17 @@ console.error('Error during scan:', error);
             if (isAppActiveRef.current) setCameraReady(true);
           }}
           facing="back"
+          animateShutter={false}
         />
       )}
 
       <View style={styles.overlayContainer} pointerEvents="box-none">
         <View
           style={[
-            styles.focusFrame,
+            isLandscape ? styles.focusFrameLandscape : styles.focusFrame,
+            isLandscape
+              ? { height: landscapeFrameHeight, left: landscapeFrameLeft, top: landscapeFrameTop }
+              : undefined,
             {
               borderColor: frameColor === 'blue' ? '#007AFF' : '#FF3B30',
               opacity: frameColor === 'blue' ? 0.3 : 1,
@@ -1284,6 +1375,7 @@ const styles = StyleSheet.create({
   overlayContainer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent' },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
   focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent' },
+  focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent' },
   statusBadges: { position: 'absolute', top: 14, left: 16, flexDirection: 'row', alignItems: 'center', gap: 8, zIndex: 100 },
   gpsBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 6, paddingHorizontal: 9, borderWidth: 1, borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.65)' },
   gpsBadgeText: { fontSize: 12, fontWeight: '700' },
