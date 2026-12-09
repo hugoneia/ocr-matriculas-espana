@@ -12,6 +12,7 @@ import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
+import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withSequence, withTiming } from 'react-native-reanimated';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { useAppDialog } from '@/hooks/use-app-dialog';
@@ -217,6 +218,27 @@ const isStartingLocationRef = useRef(false);
 const videoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recentDetectionAtRef = useRef<Map<string, number>>(new Map());
 const scannerSettingsRef = useRef<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
+
+// Parpadeo "ESCANEANDO" en vídeo (Reanimated, sin re-render ni setState):
+// toda la píldora (punto + texto) 1 -> 0.15 -> 1 en cada foto de vídeo.
+const scanBlinkOpacity = useSharedValue(1);
+const scanBlinkStyle = useAnimatedStyle(() => ({ opacity: scanBlinkOpacity.value }));
+
+const triggerScanBlink = () => {
+  const intervalMs = scannerSettingsRef.current.videoIntervalSeconds * 1_000;
+  const fadeOutMs = Math.min(200, intervalMs * 0.3);
+  const fadeInMs = Math.min(300, intervalMs * 0.45);
+  cancelAnimation(scanBlinkOpacity);
+  scanBlinkOpacity.value = withSequence(
+    withTiming(0.15, { duration: fadeOutMs }),
+    withTiming(1, { duration: fadeInMs }),
+  );
+};
+
+const resetScanBlink = () => {
+  cancelAnimation(scanBlinkOpacity);
+  scanBlinkOpacity.value = 1;
+};
 
 const showStandardToast = (message: string, type: StandardToastType) => {
 if (standardToastTimeoutRef.current) clearTimeout(standardToastTimeoutRef.current);
@@ -725,6 +747,10 @@ if (!photo.uri) {
 return;
 }
 
+      // Vídeo: parpadear la píldora "ESCANEANDO" en cada foto. Fire-and-forget:
+      // asignar el SharedValue es síncrono, sin await, sin setState ni re-render.
+      if (automatic && scanModeRef.current === 'video') triggerScanBlink();
+
       const result = await TextRecognition.recognize(photo.uri);
       if (!isAppActiveRef.current || !isScreenFocusedRef.current || (automatic && scanModeRef.current !== 'video')) return;
 
@@ -977,6 +1003,7 @@ console.error('Error during scan:', error);
     return () => {
       if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
       videoIntervalRef.current = null;
+      resetScanBlink(); // salir de vídeo / cambio de intervalo: píldora a opacidad 1
     };
   }, [scanMode, isScreenFocused, isAppActive, cameraReady, scannerSettings.videoIntervalSeconds]);
 
@@ -1068,6 +1095,7 @@ console.error('Error during scan:', error);
       beginVideoVolumeSession(); // pulsar el selector de vídeo: subir el volumen
     } else {
       endVideoVolumeSession(); // volver a manual: restaurar el volumen
+      resetScanBlink(); // en manual la píldora no se renderiza; dejarla a opacidad 1
     }
   };
 
@@ -1093,10 +1121,14 @@ console.error('Error during scan:', error);
   const gpsPresentation = getGpsPresentation();
 
   // Marco en apaisado: en coordenadas de pantalla (siempre portrait) el
-  // marco pasa a ser alto para verse horizontal al girar el móvil: 70% del
-  // lado largo x 120 de alto, centrado en el centro de la pantalla.
-  const landscapeFrameHeight = Math.round(windowHeight * 0.7);
-  const landscapeFrameTop = (windowHeight - landscapeFrameHeight) / 2;
+  // marco pasa a ser alto para verse horizontal al girar el móvil, con el
+  // MISMO tamaño que en vertical (288 x 120 en un móvil 360 x 800):
+  // ancho 120 x alto 288 (= 80% del ancho en vertical), left 120 (centrado
+  // en horizontal) y top 126 (Y 126-414, centro Y 270, punto medio entre el
+  // centro del GPS ~28 y el del selector manual/vídeo ~512). Al girar se ve
+  // de 288 x 120, igual que en vertical.
+  const landscapeFrameHeight = Math.round(windowWidth * 0.8);
+  const landscapeFrameTop = 126;
   const landscapeFrameLeft = (windowWidth - 120) / 2;
 
   return (
@@ -1116,20 +1148,6 @@ console.error('Error during scan:', error);
       )}
 
       <View style={styles.overlayContainer} pointerEvents="box-none">
-        <View
-          style={[
-            isLandscape ? styles.focusFrameLandscape : styles.focusFrame,
-            isLandscape
-              ? { height: landscapeFrameHeight, left: landscapeFrameLeft, top: landscapeFrameTop }
-              : undefined,
-            {
-              borderColor: frameColor === 'blue' ? '#007AFF' : '#FF3B30',
-              opacity: frameColor === 'blue' ? 0.3 : 1,
-            },
-          ]}
-          pointerEvents="none"
-        />
-
         <View style={styles.statusBadges} pointerEvents="none">
           <View style={[styles.gpsBadge, { borderColor: gpsPresentation.color }]}>
             <MaterialIcons name={gpsPresentation.icon} size={16} color={gpsPresentation.color} />
@@ -1180,10 +1198,10 @@ console.error('Error during scan:', error);
                 <Text style={styles.scanButtonText}>Escanear</Text>
               </TouchableOpacity>
             ) : (
-              <View style={styles.videoScanningStatus}>
+              <Animated.View style={[styles.videoScanningStatus, scanBlinkStyle]}>
                 <View style={styles.videoDot} />
                 <Text style={styles.videoScanningText}>ESCANEANDO</Text>
-              </View>
+              </Animated.View>
             )}
 
             <TouchableOpacity onPress={handleZoomPreset} style={styles.zoomButtonRight}>
@@ -1209,6 +1227,23 @@ console.error('Error during scan:', error);
             </ScrollView>
           </View>
         </View>
+
+        {/* Marco el último hijo de overlayContainer (por encima del overlay)
+            y con zIndex 90: visible en apaisado por encima del overlay, por
+            debajo de badges/toasts (100/101). pointerEvents="none": no tapa toques. */}
+        <View
+          style={[
+            isLandscape ? styles.focusFrameLandscape : styles.focusFrame,
+            isLandscape
+              ? { height: landscapeFrameHeight, left: landscapeFrameLeft, top: landscapeFrameTop }
+              : undefined,
+            {
+              borderColor: frameColor === 'blue' ? '#007AFF' : '#FF3B30',
+              opacity: frameColor === 'blue' ? 0.3 : 1,
+            },
+          ]}
+          pointerEvents="none"
+        />
       </View>
 
       {isScreenFocused && isAppActive && !cameraEnabled && (
@@ -1374,8 +1409,8 @@ const styles = StyleSheet.create({
   },
   overlayContainer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent' },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
-  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent' },
-  focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent' },
+  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 5 },
+  focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 5 },
   statusBadges: { position: 'absolute', top: 14, left: 16, flexDirection: 'row', alignItems: 'center', gap: 8, zIndex: 100 },
   gpsBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 6, paddingHorizontal: 9, borderWidth: 1, borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.65)' },
   gpsBadgeText: { fontSize: 12, fontWeight: '700' },
