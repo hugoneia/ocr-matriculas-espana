@@ -4,8 +4,13 @@
 // - Todo es fire-and-forget: el llamador nunca hace await de audio ni de
 //   volumen. Subir el volumen y reproducir corren en segundo plano.
 // - Un solo sonido activo a la vez; un alert en registro interrumpe un
-//   nodetect en curso, el resto de sonidos dentro de 700 ms se descarta
+//   nodetect en curso, el resto de sonidos dentro de 400 ms se descarta
 //   (en vídeo llega una foto cada 0,5-1 s y no se pueden acumular).
+// - activeSound se libera tras la parte audible (400 ms alert / 200 ms
+//   nodetect), no al fin del archivo: alert.mp3 tiene ~1,8 s de cola
+//   silenciosa y lo mantenía ocupado ~2,1 s, bloqueando cualquier nodetect
+//   en ese tiempo. Solo se liberan las referencias; la cola silenciosa
+//   sigue sonando (inaudible) y el sonido se descarga en didJustFinish.
 // - El volumen se restaura con temporizador en segundo plano, nunca con
 //   await al final de la reproducción.
 // - El interruptor "Sonido detecciones" (apagado por defecto) es la única
@@ -22,7 +27,11 @@ export type DetectionSoundKind = 'alert' | 'nodetect';
 
 const ALERT_SOUND = require('@/assets/sounds/alert.mp3'); // en registro o alerta personalizada
 const NODETECT_SOUND = require('@/assets/sounds/nodetect.mp3'); // sin registro y sin alerta personalizada
-const MIN_INTERVAL_MS = 700; // throttle entre sonidos (alert.mp3 dura ~1 s)
+const MIN_INTERVAL_MS = 400; // throttle entre sonidos: menor que el intervalo de vídeo (500 ms) para no descartar detecciones alternas de matrículas distintas; un sonido en curso sigue bloqueando por activeSound
+// Ventana audible de cada sonido: pasado este tiempo solo se liberan las
+// referencias de activeSound (la cola silenciosa restante no se corta de
+// forma audible: alert suena fuerte ~300 ms, nodetect dura 144 ms en total).
+const AUDIBLE_WINDOW_MS: Record<DetectionSoundKind, number> = { alert: 400, nodetect: 200 };
 const RESTORE_DELAY_MS = 1_500; // restaurar el volumen 1,5 s tras iniciar la reproducción
 
 let enabled = false;
@@ -158,6 +167,14 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
         }
       });
       await sound.playAsync();
+      // Liberar activeSound tras la parte audible, no al fin del archivo
+      // (ver cabecera): si ya no es el sonido activo, no tocar nada.
+      setTimeout(() => {
+        if (activeSound === sound) {
+          activeSound = null;
+          activeKind = null;
+        }
+      }, AUDIBLE_WINDOW_MS[kind]);
       // Manual: restaurar tras la reproducción con temporizador, sin await.
       // Vídeo: no restaurar; el volumen se mantiene hasta endVideoVolumeSession().
       if (!videoSession) {
