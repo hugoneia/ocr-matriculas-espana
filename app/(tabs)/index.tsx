@@ -679,12 +679,17 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
 );
 };
 
-  const saveMatchedPlateWithLocation = async (plate: string, location: Location.LocationObject) => {
+  const saveMatchedPlateWithLocation = async (plate: string, location: Location.LocationObject | null) => {
     const matchedFile = getMatchedPlatesFile();
     const now = new Date();
     const date = now.toLocaleDateString('es-ES');
     const time = now.toLocaleTimeString('es-ES', { hour12: false });
-    const coordinates = `${location.coords.latitude},${location.coords.longitude}`;
+    // A2: una detección confirmada en registro nunca se pierde por falta
+    // de GPS: sin posición válida se guarda la fila con coordenadas vacías.
+    if (!location) {
+      console.warn('[OCR][GPS] Detección en registro sin GPS válido: se guarda sin coordenadas.', plate);
+    }
+    const coordinates = location ? `${location.coords.latitude},${location.coords.longitude}` : '';
     const entry = `${plate},${date},${time},"${coordinates}",OK\n`;
 
     let currentContent = '';
@@ -827,7 +832,7 @@ return;
 
       const location = await getRegistrationLocation();
 
-      if (location && !bypassRegistrationsRef.current) {
+      if (!bypassRegistrationsRef.current) {
         await saveMatchedPlateWithLocation(detectedPlate, location);
       }
 
