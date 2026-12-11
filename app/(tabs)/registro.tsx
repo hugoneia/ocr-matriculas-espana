@@ -686,18 +686,38 @@ export default function AjustesScreen() {
 
   const handleSaveTimes = async () => {
     try {
+      // A5: pasar las cadenas tal cual a normalizeScannerSettings, que ya
+      // trata la coma decimal española ("0,5"). Antes Number("0,5") era
+      // NaN y toValidSeconds devolvía el fallback (1 s).
       const settings = normalizeScannerSettings({
-        videoIntervalSeconds: Number(timeInputs.videoIntervalSeconds),
-        duplicateWindowSeconds: Number(timeInputs.duplicateWindowSeconds),
-        standardToastDurationSeconds: Number(timeInputs.standardToastDurationSeconds),
-        customToastDurationSeconds: Number(timeInputs.customToastDurationSeconds),
-        gpsUpdateIntervalSeconds: Number(timeInputs.gpsUpdateIntervalSeconds),
+        videoIntervalSeconds: timeInputs.videoIntervalSeconds,
+        duplicateWindowSeconds: timeInputs.duplicateWindowSeconds,
+        standardToastDurationSeconds: timeInputs.standardToastDurationSeconds,
+        customToastDurationSeconds: timeInputs.customToastDurationSeconds,
+        gpsUpdateIntervalSeconds: timeInputs.gpsUpdateIntervalSeconds,
       });
       const saved = await saveScannerSettings(settings);
       setTimeInputs(toTimeInputs(saved));
+      // Mostrar los valores realmente guardados cuando alguno difiere de
+      // lo tecleado (coma, valor inválido o fuera de rango -> fallback).
+      const timeLabels: { key: keyof TimeInputs; label: string }[] = [
+        { key: 'videoIntervalSeconds', label: 'Captura entre fotogramas (Vídeo)' },
+        { key: 'duplicateWindowSeconds', label: 'Ignorar duplicados' },
+        { key: 'standardToastDurationSeconds', label: 'Duración toast estándar' },
+        { key: 'customToastDurationSeconds', label: 'Duración alerta personalizada' },
+        { key: 'gpsUpdateIntervalSeconds', label: 'Intervalo de actualización GPS' },
+      ];
+      const changedLines = timeLabels
+        .filter(({ key }) => {
+          const typed = Number(timeInputs[key].replace(',', '.'));
+          return !Number.isFinite(typed) || typed !== saved[key];
+        })
+        .map(({ key, label }) => `• ${label}: ${saved[key]} s`);
       showDialog({
         title: 'Tiempos guardados',
-        message: 'Los nuevos tiempos se aplicarán en Cámara al volver a esa pestaña.',
+        message: changedLines.length > 0
+          ? `Los nuevos tiempos se aplicarán en Cámara al volver a esa pestaña.\n\nValores guardados (alguno difiere de lo tecleado):\n${changedLines.join('\n')}`
+          : 'Los nuevos tiempos se aplicarán en Cámara al volver a esa pestaña.',
         type: "success",
       });
     } catch (error) {
