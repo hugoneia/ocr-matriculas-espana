@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
+import { isValidSpanishPlate } from "@/lib/license-plate";
 
 export const IMPORTED_PLATES_STORAGE_KEY = "imported_plates";
 
@@ -53,6 +54,7 @@ export async function importPlatesCSV(
 ): Promise<{
   newImportedPlates: Record<string, ImportedPlateData>;
   newCount: number;
+  invalidCount: number;
 } | null> {
   let selectedUri: string;
 
@@ -90,11 +92,20 @@ export async function importPlatesCSV(
 
   const newImportedPlates: Record<string, ImportedPlateData> = {};
   const firstRowIsHeader = lines[0]?.toUpperCase().includes("MATR") ?? false;
+  let invalidCount = 0;
 
   for (let i = firstRowIsHeader ? 1 : 0; i < lines.length; i += 1) {
     const columns = lines[i].split(",");
     const plate = columns[0]?.replace(/"/g, "").trim().toUpperCase();
     if (!plate) continue;
+
+    // A1: solo se importan matrículas con formato español válido
+    // (4 números + 3 consonantes, lib/license-plate.ts). Las inválidas
+    // se descartan y se cuentan; no se importan ni se persisten.
+    if (!isValidSpanishPlate(plate)) {
+      invalidCount += 1;
+      continue;
+    }
 
     newImportedPlates[plate] = {
       fecha: columns[1]?.replace(/"/g, "").trim() ?? "",
@@ -103,6 +114,21 @@ export async function importPlatesCSV(
   }
 
   const previousImportedPlates = await getImportedPlates();
+
+  // A1: CSV sin matrículas válidas (vacío, solo cabecera o solo
+  // inválidas) NO borra el registro anterior: no se persiste nada y se
+  // devuelve el registro previo con newCount 0, de modo que ambos
+  // llamadores muestran el aviso "+0 nuevas" sin tocar AsyncStorage.
+  if (Object.keys(newImportedPlates).length === 0) {
+    if (invalidCount > 0) {
+      console.warn(
+        `[OCR][CSV-DIAG] CSV sin matrículas válidas: ${invalidCount} inválida(s) descartada(s); registro anterior intacto.`,
+      );
+    }
+    await FileSystem.deleteAsync(tempUri, { idempotent: true });
+    return { newImportedPlates: previousImportedPlates, newCount: 0, invalidCount };
+  }
+
   const newCount = Object.keys(newImportedPlates).filter(
     (plate) => !(plate in previousImportedPlates),
   ).length;
@@ -114,5 +140,5 @@ export async function importPlatesCSV(
 
   await FileSystem.deleteAsync(tempUri, { idempotent: true });
 
-  return { newImportedPlates, newCount };
+  return { newImportedPlates, newCount, invalidCount };
 }
