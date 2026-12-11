@@ -311,6 +311,10 @@ const videoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // todo el historial en cada detección; se invalida al salir de la
   // pestaña (otras pestañas pueden modificarlo mientras tanto).
   const allDetectionsRef = useRef<StoredDetection[] | null>(null);
+  // Fase 2 (B6): caché en memoria para las recargas al enfocar: se guarda
+  // el contenido crudo leído y solo se escribe estado si cambió.
+  const lastImportedPlatesRawRef = useRef<string | null | undefined>(undefined);
+  const lastScannedPlatesJsonRef = useRef<string | null>(null);
 const scannerSettingsRef = useRef<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
 
 // Flash local "ESCANEANDO" en vídeo (estado de React, sin Reanimated):
@@ -524,10 +528,17 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   const loadNotificationSettings = async () => {
     try {
       const storedRules = await AsyncStorage.getItem(NOTIFICATION_RULES_STORAGE_KEY);
-      if (storedRules) setNotificationRules(JSON.parse(storedRules));
+      if (storedRules) {
+        // Fase 2 (B6): no re-escribir el estado si las reglas no cambiaron.
+        const parsedRules = JSON.parse(storedRules);
+        if (JSON.stringify(parsedRules) !== JSON.stringify(notificationRulesRef.current)) setNotificationRules(parsedRules);
+      }
 
       const storedGlobal = await AsyncStorage.getItem(GLOBAL_NOTIFICATIONS_KEY);
-      if (storedGlobal !== null) setGlobalNotificationsActive(JSON.parse(storedGlobal));
+      if (storedGlobal !== null) {
+        const parsedGlobal = JSON.parse(storedGlobal);
+        if (parsedGlobal !== globalNotificationsRef.current) setGlobalNotificationsActive(parsedGlobal);
+      }
     } catch (error) {
       console.error('Error loading notification settings:', error);
     }
@@ -535,8 +546,10 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
 
   const loadOperationalSettings = async () => {
     const settings = await loadScannerSettings();
+    // Fase 2 (B6): el ref se actualiza siempre, el estado solo si cambió.
+    const changed = JSON.stringify(settings) !== JSON.stringify(scannerSettingsRef.current);
     scannerSettingsRef.current = settings;
-    setScannerSettings(settings);
+    if (changed) setScannerSettings(settings);
   };
 
   const loadSaveDetectionImageSetting = async () => {
@@ -553,8 +566,10 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     try {
       const stored = await AsyncStorage.getItem(BYPASS_REGISTRATIONS_STORAGE_KEY);
       const enabled = stored === 'true';
+      // Fase 2 (B6): no re-escribir el estado si el valor no cambió.
+      const changed = enabled !== bypassRegistrationsRef.current;
       bypassRegistrationsRef.current = enabled;
-      setBypassRegistrationsEnabled(enabled);
+      if (changed) setBypassRegistrationsEnabled(enabled);
     } catch (error) {
       console.error('Error loading bypass registrations setting:', error);
     }
@@ -718,8 +733,13 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   };
 
   const loadImportedPlates = async () => {
-    const importedStore = parseImportedPlateStore(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
-    setImportedPlates(importedStore);
+    const rawValue = await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY);
+    // Fase 2 (B6): si el contenido crudo no cambió, no re-parsear ni
+    // re-escribir el estado. El evento imported-plates-updated ya
+    // recarga al importar, así que el cambio se detecta igual.
+    if (rawValue === lastImportedPlatesRawRef.current) return;
+    lastImportedPlatesRawRef.current = rawValue;
+    setImportedPlates(parseImportedPlateStore(rawValue));
   };
 
   const readAllDetectedPlates = async (): Promise<StoredDetection[]> => {
@@ -765,12 +785,15 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     try {
       const allDetections = await readAllDetectedPlates();
       const importedStore = parseImportedPlateStore(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
-      setScannedPlates(
-        allDetections
-          .map(({ plate, timestamp }) => ({ plate, isInRegistry: plate in importedStore, timestamp }))
-          .reverse()
-          .slice(0, MAX_VISIBLE_SCANNED_PLATES),
-      );
+      const nextPlates = allDetections
+        .map(({ plate, timestamp }) => ({ plate, isInRegistry: plate in importedStore, timestamp }))
+        .reverse()
+        .slice(0, MAX_VISIBLE_SCANNED_PLATES);
+      // Fase 2 (B6): no re-escribir el estado si la lista no cambió.
+      const nextJson = JSON.stringify(nextPlates);
+      if (nextJson === lastScannedPlatesJsonRef.current) return;
+      lastScannedPlatesJsonRef.current = nextJson;
+      setScannedPlates(nextPlates);
     } catch (error) {
       console.error('Error loading scanned plates:', error);
     }
@@ -792,6 +815,7 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   // re-renderice con cada tick de GPS o flash de HomeScreen.
   const clearScannedPlates = useCallback(async () => {
     allDetectionsRef.current = [];
+    lastScannedPlatesJsonRef.current = '[]';
     await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify([]));
     setScannedPlates([]);
   }, []);
@@ -827,12 +851,14 @@ const saveDetectionForMainList = async (plate: string) => {
       const now = Date.now();
       const nextEntries = [...entries, { plate, timestamp: now }].slice(-ALL_DETECTIONS_MAX_ENTRIES);
       allDetectionsRef.current = nextEntries;
-      setScannedPlates(
-        nextEntries
-          .map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current, timestamp: entry.timestamp }))
-          .reverse()
-          .slice(0, MAX_VISIBLE_SCANNED_PLATES),
-      );
+      const nextPlates = nextEntries
+        .map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current, timestamp: entry.timestamp }))
+        .reverse()
+        .slice(0, MAX_VISIBLE_SCANNED_PLATES);
+      // Fase 2 (B6): mantener la caché de enfoque al día para que la
+      // recarga al volver no re-escriba la misma lista.
+      lastScannedPlatesJsonRef.current = JSON.stringify(nextPlates);
+      setScannedPlates(nextPlates);
       persistAllDetections();
     } catch (error) {
       // Fire-and-forget: un fallo guardando el historial no cambia el
@@ -1219,6 +1245,10 @@ console.error('Error during scan:', error);
     if (scanFlashTimeoutRef.current) clearTimeout(scanFlashTimeoutRef.current);
   }, []);
 
+  // Fase 2 (B6): al enfocar se revalidan los datos, pero cada loader es
+  // no-op si su fuente no cambió (caché en memoria + comparar antes de
+  // escribir estado), en vez de re-parsear y re-renderizar siempre. Los
+  // cambios por importación llegan por imported-plates-updated.
   useFocusEffect(
     useCallback(() => {
       isScreenFocusedRef.current = true;
