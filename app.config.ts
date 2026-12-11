@@ -94,6 +94,7 @@ const config: ExpoConfig = {
   },
   plugins: [
     "expo-router",
+    "./plugins/with-safe-share-intent",
     [
       "expo-share-intent",
       {
