@@ -72,6 +72,27 @@ const FOCUS_FRAME_PORTRAIT_HEIGHT = 120;
 // D4: top del marco en apaisado antes de medir los elementos reales.
 const LANDSCAPE_FRAME_TOP_FALLBACK = 126;
 
+// A17: watchdog genérico: si la promesa no resuelve en `ms`, rechaza.
+// La promesa original sigue en segundo plano, pero el llamador deja de
+// esperar. El temporizador se limpia siempre al resolver/rechazar.
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} agotó el tiempo (${ms} ms)`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+// A17: OCR 5 s, obtención de posición 10 s.
+const OCR_TIMEOUT_MS = 5_000;
+const REGISTRATION_LOCATION_TIMEOUT_MS = 10_000;
+
 const getMatchedPlatesFile = () => new File(Paths.document, MATCHED_PLATES_FILE_NAME);
 
 // Fase 2 (A8/B2): borrado best-effort de archivos temporales (foto de la
@@ -167,6 +188,11 @@ export default function HomeScreen() {
   const evidenceQueueRef = useRef<DetectionEvidence[]>([]);
   const evidenceCurrentRef = useRef(false);
   const evidenceCaptureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // A7: si el permiso de MediaLibrary ya se denegó en esta sesión, no
+  // volver a pedirlo en cada detección. Aquí solo se comprueba con
+  // getPermissionsAsync(); el permiso se pide al activar el interruptor
+  // "Guardar capturas" en Ajustes.
+  const mediaLibraryPermissionDeniedRef = useRef(false);
   const saveDetectionImageRef = useRef(false);
   const bypassRegistrationsRef = useRef(false);
   const manualGpsEnabledRef = useRef(false);
@@ -174,6 +200,8 @@ export default function HomeScreen() {
   const standardToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const customToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanFlashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // C11: temporizador que devuelve el marco a azul tras una detección.
+  const frameColorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const zoomIndexRef = useRef(0);
   const appState = useRef(AppState.currentState);
   const importedPlatesRef = useRef<Record<string, ImportedPlateData>>({});
@@ -477,17 +505,16 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     location: Location.LocationObject | null,
   ) => {
     if (!saveDetectionImageRef.current || Platform.OS === 'web') return;
+    // A7: denegación cacheada en la sesión: no volver a pedir el permiso
+    // en cada detección.
+    if (mediaLibraryPermissionDeniedRef.current) return;
 
     try {
       const permission = await MediaLibrary.getPermissionsAsync(true, ['photo']);
-      let permissionGranted = permission.status === 'granted';
+      const permissionGranted = permission.status === 'granted';
 
       if (!permissionGranted) {
-        const requested = await MediaLibrary.requestPermissionsAsync(true, ['photo']);
-        permissionGranted = requested.status === 'granted';
-      }
-
-      if (!permissionGranted) {
+        mediaLibraryPermissionDeniedRef.current = true;
         console.warn('Permiso para guardar imágenes no concedido.');
         return;
       }
@@ -799,7 +826,14 @@ return;
       // setState + temporizador, sin await y sin bloquear la detección.
       if (automatic && scanModeRef.current === 'video') triggerScanFlash();
 
-      const result = await TextRecognition.recognize(photo.uri);
+      // A17: watchdog de 5 s al OCR: sin él, un recognize colgado deja
+      // isProcessingRef en true hasta que resuelva (el finally ya lo
+      // libera, pero la pantalla quedaba sin escanear entretanto).
+      const result = await withTimeout(
+        TextRecognition.recognize(photo.uri),
+        OCR_TIMEOUT_MS,
+        'OCR',
+      );
       if (!isAppActiveRef.current || !isScreenFocusedRef.current || (automatic && scanModeRef.current !== 'video')) return;
 
       const candidate = extractSpanishPlateFromOcr(result);
@@ -823,9 +857,8 @@ return;
       }
       const rule = notificationRulesRef.current[detectedPlate];
       const hasCustomAlert = Boolean(globalNotificationsRef.current && rule?.active && rule.message);
-      const showCustomAlert = (locationSaved = false) => {
-        const suffix = locationSaved ? '' : '';
-        showCustomToast(`🔔 ${rule?.message}${suffix}`);
+      const showCustomAlert = () => {
+        showCustomToast(`🔔 ${rule?.message}`);
       };
 
       if (!(detectedPlate in importedPlatesRef.current)) {
@@ -847,7 +880,10 @@ return;
 
       setFrameColor('red');
       if (Platform.OS !== 'web') void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      setTimeout(() => setFrameColor('blue'), 500);
+      // C11: guardar el id y limpiar el anterior antes de rearmar, para
+      // que dos detecciones seguidas no dejen un temporizador huérfano.
+      if (frameColorTimeoutRef.current) clearTimeout(frameColorTimeoutRef.current);
+      frameColorTimeoutRef.current = setTimeout(() => setFrameColor('blue'), 500);
 
       // Toast y sonido ANTES del GPS y del CSV: el aviso no espera al I/O
       // más lento. El guardado en registro sigue después, sin cambios.
@@ -865,7 +901,20 @@ return;
       // Fase 2 (B1/B3): historial tras el toast+sonido, fire-and-forget.
       void saveDetectionForMainList(detectedPlate);
 
-      const location = await getRegistrationLocation();
+      // A17: watchdog de 10 s a la posición. Si agota el tiempo, se guarda
+      // sin coordenadas (A2: una detección en registro nunca se pierde
+      // por falta de GPS) en vez de perder la fila por el throw.
+      let location: Location.LocationObject | null = null;
+      try {
+        location = await withTimeout(
+          getRegistrationLocation(),
+          REGISTRATION_LOCATION_TIMEOUT_MS,
+          'Posición para registro',
+        );
+      } catch (error) {
+        console.warn('[OCR][GPS] Posición para registro agotó el tiempo: se guarda sin coordenadas.', error);
+        location = null;
+      }
 
       if (!bypassRegistrationsRef.current) {
         await saveMatchedPlateWithLocation(detectedPlate, location);
@@ -1032,6 +1081,9 @@ console.error('Error during scan:', error);
         // memoria: recargarlos como al enfocar Cámara.
         void applyAllSettings();
         preloadScanSound();
+        // A13: al ir a segundo plano se cerró la sesión de volumen de
+        // vídeo; al volver, reabrirla si se sigue en modo vídeo.
+        if (scanModeRef.current === 'video') beginVideoVolumeSession();
         if (isScreenFocusedRef.current) void ensureLocationTracking();
       }
 
@@ -1065,9 +1117,11 @@ console.error('Error during scan:', error);
     scannerSettingsRef.current = scannerSettings;
   }, [scannerSettings]);
 
-  // Limpieza del temporizador del flash "ESCANEANDO" al desmontar el componente.
+  // Limpieza de los temporizadores del flash "ESCANEANDO" y del marco
+  // rojo al desmontar el componente.
   useEffect(() => () => {
     if (scanFlashTimeoutRef.current) clearTimeout(scanFlashTimeoutRef.current);
+    if (frameColorTimeoutRef.current) clearTimeout(frameColorTimeoutRef.current);
   }, []);
 
   // Fase 2 (B6): al enfocar se revalidan los datos, pero cada loader es
@@ -1429,6 +1483,17 @@ console.error('Error during scan:', error);
             ]}
             resizeMode="cover"
             onLoad={() => setEvidenceImageLoaded(true)}
+            // C12: sin onError, una imagen que no carga deja la evidencia
+            // colgada: el efecto espera evidenceImageLoaded para siempre
+            // y la cola FIFO no avanza. Al fallar, se descarta la
+            // evidencia y se pasa a la siguiente.
+            onError={() => {
+              console.warn('No se pudo cargar la imagen de evidencia; se descarta.');
+              evidenceCurrentRef.current = false;
+              setDetectionEvidence(null);
+              setEvidenceImageLoaded(false);
+              dequeueDetectionEvidence();
+            }}
           />
 
           <View style={styles.evidenceToastArea}>
