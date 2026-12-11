@@ -22,6 +22,9 @@ import {
   endVideoVolumeSession,
   ensureDetectionVolumeBoosted,
   playDetectionSound,
+  playScanSound,
+  preloadScanSound,
+  releaseScanSound,
   scheduleDetectionVolumeRestore,
   setDetectionSoundEnabled,
 } from '@/lib/detection-sound';
@@ -749,9 +752,17 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
       });
 
 if (!photo.uri) {
-        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) showStandardToast('No se detectó matrícula válida', 'error');
+        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+          showStandardToast('No se detectó matrícula válida', 'error');
+          playDetectionSound('error');
+        }
 return;
 }
+
+      // Cada foto: sonido de escaneo por su canal propio (precargado,
+      // sin throttle de detección y sin bloquear el OCR). Fire-and-forget,
+      // en manual y en vídeo, antes del OCR.
+      playScanSound();
 
       // Vídeo: flash local en la píldora "ESCANEANDO" en cada foto. Fire-and-forget:
       // setState + temporizador, sin await y sin bloquear la detección.
@@ -762,7 +773,10 @@ return;
 
       const candidate = extractSpanishPlateFromOcr(result);
       if (!candidate) {
-        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) showStandardToast('No se detectó matrícula válida', 'error');
+        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+          showStandardToast('No se detectó matrícula válida', 'error');
+          playDetectionSound('error');
+        }
         return;
       }
 
@@ -828,7 +842,10 @@ return;
       );
 } catch (error) {
 console.error('Error during scan:', error);
-      if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) showStandardToast('No se detectó matrícula válida', 'error');
+      if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+        showStandardToast('No se detectó matrícula válida', 'error');
+        playDetectionSound('error');
+      }
     } finally {
       isProcessingRef.current = false;
       // Manual: restaurar el volumen tras el escaneo (con temporizador en
@@ -905,6 +922,7 @@ console.error('Error during scan:', error);
         void persistZoomIndex(zoomIndexRef.current);
         void pauseCameraPreview();
         stopLocationTracking();
+        releaseScanSound(); // ir a segundo plano: liberar el scan precargado
         endVideoVolumeSession(); // ir a segundo plano: restaurar el volumen
       }
 
@@ -913,6 +931,13 @@ console.error('Error during scan:', error);
         setIsAppActive(true);
         void restoreSavedZoom();
         void resumeCameraPreview();
+        // Volver de un intent (p. ej. importar CSV) pierde los ajustes en
+        // memoria: recargarlos como al enfocar Cámara.
+        void loadDetectionSoundSetting();
+        void loadBypassRegistrationsSetting();
+        void loadOperationalSettings();
+        void loadNotificationSettings();
+        preloadScanSound();
         if (isScreenFocusedRef.current) void ensureLocationTracking();
       }
 
@@ -963,7 +988,7 @@ console.error('Error during scan:', error);
       void loadOperationalSettings();
       void loadSaveDetectionImageSetting();
       void loadBypassRegistrationsSetting();
-      void loadDetectionSoundSetting();
+      void loadDetectionSoundSetting().then(() => preloadScanSound());
       void loadManualGpsSetting();
       void loadRecentDetections();
       void loadImportedPlates();
@@ -975,6 +1000,7 @@ console.error('Error during scan:', error);
         setCameraEnabled(false);
         setCameraReady(false);
         setIsTorchOn(false);
+        releaseScanSound(); // salir de Cámara: liberar el scan precargado
         endVideoVolumeSession(); // salir de Cámara: restaurar el volumen
       };
     }, []),
