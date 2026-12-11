@@ -46,6 +46,26 @@ interface TimeInputs {
   gpsUpdateIntervalSeconds: string;
 }
 
+// A17: watchdog genérico: si la promesa no resuelve en `ms`, rechaza.
+// La promesa original sigue en segundo plano, pero el llamador deja de
+// esperar. El temporizador se limpia siempre al resolver/rechazar.
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} agotó el tiempo (${ms} ms)`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+// A17: obtención de posición 10 s (mismo plazo que en Cámara).
+const LOCATION_TIMEOUT_MS = 10_000;
+
 function toTimeInputs(settings: ScannerSettings): TimeInputs {
   return {
     videoIntervalSeconds: String(settings.videoIntervalSeconds),
@@ -72,7 +92,19 @@ export default function AjustesScreen() {
   // Escritura optimista en curso: mientras esté activa, la recarga de
   // useFocusEffect / eventos no debe pisar el valor que el usuario acaba
   // de cambiar con lo que aún hay en AsyncStorage.
-  const settingsWriteInProgressRef = useRef(false);
+  // A12: contador de escrituras optimistas en curso, no un booleano
+  // único. Dos interruptores movidos a la vez (o un guardado de reglas
+  // mientras otro ajuste persiste) ya no se pisan: la primera escritura
+  // que termina no despeja el flag mientras quede otra en curso, y la
+  // recarga de ajustes al enfocar/volver no se salta por ello.
+  const settingsWritesInProgressRef = useRef(0);
+  const beginSettingsWrite = () => {
+    settingsWritesInProgressRef.current += 1;
+  };
+  const endSettingsWrite = () => {
+    settingsWritesInProgressRef.current = Math.max(0, settingsWritesInProgressRef.current - 1);
+  };
+  const isSettingsWriteInProgress = () => settingsWritesInProgressRef.current > 0;
   const appStateRef = useRef(AppState.currentState);
   const manualGpsSectionYRef = useRef(0);
   const [timeInputs, setTimeInputs] = useState<TimeInputs>(toTimeInputs(DEFAULT_SCANNER_SETTINGS));
@@ -100,7 +132,7 @@ export default function AjustesScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      if (settingsWriteInProgressRef.current) return;
+      if (isSettingsWriteInProgress()) return;
       void applyAllSettings();
     }, []),
   );
@@ -108,7 +140,7 @@ export default function AjustesScreen() {
   const reloadAllSettings = () => {
     // Sin esperar a cambiar de pestaña: la misma recarga que al enfocar
     // Ajustes, pero ignorada si hay una escritura optimista en curso.
-    if (settingsWriteInProgressRef.current) return;
+    if (isSettingsWriteInProgress()) return;
     void applyAllSettings();
   };
 
@@ -217,7 +249,7 @@ export default function AjustesScreen() {
     if (!value) {
       // Optimista: el Switch se mueve ya; si no se persiste, se revierte.
       setManualGpsEnabled(false);
-      settingsWriteInProgressRef.current = true;
+      beginSettingsWrite();
       try {
         await AsyncStorage.setItem(MANUAL_GPS_ENABLED_STORAGE_KEY, 'false');
       } catch (error) {
@@ -229,7 +261,7 @@ export default function AjustesScreen() {
           type: "error",
         });
       } finally {
-        settingsWriteInProgressRef.current = false;
+        endSettingsWrite();
       }
 
       return;
@@ -246,7 +278,7 @@ export default function AjustesScreen() {
       }
 
       setManualGpsEnabled(true);
-      settingsWriteInProgressRef.current = true;
+      beginSettingsWrite();
       try {
         await AsyncStorage.setItem(MANUAL_GPS_ENABLED_STORAGE_KEY, 'true');
       } catch (error) {
@@ -258,7 +290,7 @@ export default function AjustesScreen() {
           type: "error",
         });
       } finally {
-        settingsWriteInProgressRef.current = false;
+        endSettingsWrite();
       }
     } catch (error) {
       console.error('Error enabling manual GPS:', error);
@@ -303,9 +335,16 @@ export default function AjustesScreen() {
 
       if (permission.status === 'granted' && servicesEnabled) {
         try {
-          const currentLocation = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.High,
-          });
+          // A17: watchdog de 10 s; si agota el tiempo se pasa al siguiente
+          // fallback (coordenadas del campo, última conocida) en vez de
+          // dejar el mapa sin abrir.
+          const currentLocation = await withTimeout(
+            Location.getCurrentPositionAsync({
+              accuracy: Location.Accuracy.High,
+            }),
+            LOCATION_TIMEOUT_MS,
+            'Posición actual para el mapa',
+          );
 
           if (
             Number.isFinite(currentLocation.coords.latitude) &&
@@ -338,9 +377,15 @@ export default function AjustesScreen() {
       //    disponible en el dispositivo.
       if (!coordinates) {
         try {
-          const lastKnown = await Location.getLastKnownPositionAsync({
-            requiredAccuracy: 1000,
-          });
+          // A17: watchdog de 10 s; si agota el tiempo se avisa de que no
+          // hay ubicación disponible en vez de dejar el mapa sin abrir.
+          const lastKnown = await withTimeout(
+            Location.getLastKnownPositionAsync({
+              requiredAccuracy: 1000,
+            }),
+            LOCATION_TIMEOUT_MS,
+            'Última posición conocida para el mapa',
+          );
 
           if (
             lastKnown &&
@@ -394,7 +439,7 @@ export default function AjustesScreen() {
     // setItem falla, se revierte. Antes se esperaba a AsyncStorage y, como
     // el Switch es controlado, animaba, volvía y volvía a animar.
     setBypassRegistrationsEnabled(value);
-    settingsWriteInProgressRef.current = true;
+    beginSettingsWrite();
     try {
       await AsyncStorage.setItem(BYPASS_REGISTRATIONS_STORAGE_KEY, String(value));
     } catch (error) {
@@ -406,7 +451,7 @@ export default function AjustesScreen() {
         type: "error",
       });
     } finally {
-      settingsWriteInProgressRef.current = false;
+      endSettingsWrite();
     }
   };
 
@@ -414,7 +459,7 @@ export default function AjustesScreen() {
     // Optimista: primero se mueve el Switch y después se persiste; si el
     // setItem falla, se revierte.
     setDetectionSoundEnabled(value);
-    settingsWriteInProgressRef.current = true;
+    beginSettingsWrite();
     try {
       await AsyncStorage.setItem(DETECTION_SOUND_STORAGE_KEY, String(value));
     } catch (error) {
@@ -426,7 +471,7 @@ export default function AjustesScreen() {
         type: "error",
       });
     } finally {
-      settingsWriteInProgressRef.current = false;
+      endSettingsWrite();
     }
   };
 
@@ -434,7 +479,7 @@ export default function AjustesScreen() {
     if (!value) {
       // Optimista: el Switch se mueve ya; si no se persiste, se revierte.
       setSaveDetectionImageEnabled(false);
-      settingsWriteInProgressRef.current = true;
+      beginSettingsWrite();
       try {
         await AsyncStorage.setItem(SAVE_DETECTION_IMAGE_STORAGE_KEY, 'false');
       } catch (error) {
@@ -446,7 +491,7 @@ export default function AjustesScreen() {
           type: "error",
         });
       } finally {
-        settingsWriteInProgressRef.current = false;
+        endSettingsWrite();
       }
       return;
     }
@@ -455,7 +500,7 @@ export default function AjustesScreen() {
     // se deniega, se revierte (solo en ese caso) y se avisa. Si se
     // concede, se persiste; si la persistencia falla, también se revierte.
     setSaveDetectionImageEnabled(true);
-    settingsWriteInProgressRef.current = true;
+    beginSettingsWrite();
     try {
       const permission = await MediaLibrary.getPermissionsAsync(true, ['photo']);
       let permissionGranted = permission.status === 'granted';
@@ -485,7 +530,7 @@ export default function AjustesScreen() {
         type: "error",
       });
     } finally {
-      settingsWriteInProgressRef.current = false;
+      endSettingsWrite();
     }
   };
 
@@ -582,7 +627,7 @@ export default function AjustesScreen() {
     const previousGlobalActive = globalNotificationsActive;
     setNotificationRules(newRules);
     setGlobalNotificationsActive(globalActive);
-    settingsWriteInProgressRef.current = true;
+    beginSettingsWrite();
     try {
       await AsyncStorage.setItem(NOTIFICATION_RULES_STORAGE_KEY, JSON.stringify(newRules));
       await AsyncStorage.setItem(GLOBAL_NOTIFICATIONS_KEY, JSON.stringify(globalActive));
@@ -596,7 +641,7 @@ export default function AjustesScreen() {
         type: "error",
       });
     } finally {
-      settingsWriteInProgressRef.current = false;
+      endSettingsWrite();
     }
   };
 
