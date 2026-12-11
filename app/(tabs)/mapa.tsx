@@ -186,18 +186,56 @@ export default function MapaScreen() {
   const mapTypeBeforeEditingRef = useRef<"standard" | "satellite">("standard");
   const hasCenteredOnEntryRef = useRef(false);
 
+  // Fase 2 (B6): caché en memoria de la última carga al enfocar. Si el CSV
+  // y las marcas de nuevos no cambiaron, no se re-parsea ni se re-escribe
+  // estado. undefined = aún no cargado.
+  const lastCsvContentRef = useRef<string | null | undefined>(undefined);
+  const lastNewRecordKeysRawRef = useRef<string | null | undefined>(undefined);
+  const lastRecordsJsonRef = useRef<string | null>(null);
+  const lastNewRecordKeysJsonRef = useRef<string | null>(null);
+
   const loadRecords = useCallback(async () => {
+    // Fase 2 (B6): solo se escribe estado si cambió.
+    const applyNewRecordKeys = (keys: Set<string>) => {
+      const keysJson = JSON.stringify([...keys].sort());
+      if (keysJson === lastNewRecordKeysJsonRef.current) return;
+      lastNewRecordKeysJsonRef.current = keysJson;
+      setNewRecordKeys(keys);
+    };
+
     try {
       const csvFile = getCsvFile();
       const info = await csvFile.info();
+      const content = info.exists ? await csvFile.text() : null;
+      const storedNewRecordKeys = await AsyncStorage.getItem(
+        NEW_RECORD_KEYS_STORAGE_KEY,
+      );
 
-      if (!info.exists) {
-        setRecords([]);
-        setLoaded(true);
+      // Fase 2 (B6): si el CSV y las marcas no cambiaron desde la última
+      // carga, no re-parsear ni re-escribir estado. Las ediciones (arrastre
+      // de marcador, entrada manual, borrado) cambian el CSV y la siguiente
+      // carga procede.
+      if (
+        lastRecordsJsonRef.current !== null &&
+        content === lastCsvContentRef.current &&
+        storedNewRecordKeys === lastNewRecordKeysRawRef.current
+      ) {
         return;
       }
 
-      const content = await csvFile.text();
+      lastCsvContentRef.current = content;
+      lastNewRecordKeysRawRef.current = storedNewRecordKeys;
+
+      if (!info.exists || content === null) {
+        const emptyJson = "[]";
+        if (emptyJson !== lastRecordsJsonRef.current) {
+          lastRecordsJsonRef.current = emptyJson;
+          setRecords([]);
+        }
+        applyNewRecordKeys(new Set());
+        setLoaded(true);
+        return;
+      }
 
       const lines = content
         .split(/\r?\n/)
@@ -213,13 +251,13 @@ export default function MapaScreen() {
         }
       }
 
-      setRecords(parsed);
+      const recordsJson = JSON.stringify(parsed);
+      if (recordsJson !== lastRecordsJsonRef.current) {
+        lastRecordsJsonRef.current = recordsJson;
+        setRecords(parsed);
+      }
 
       try {
-        const storedNewRecordKeys = await AsyncStorage.getItem(
-          NEW_RECORD_KEYS_STORAGE_KEY,
-        );
-
         if (storedNewRecordKeys) {
           const parsedKeys = JSON.parse(storedNewRecordKeys);
 
@@ -233,26 +271,27 @@ export default function MapaScreen() {
                 typeof key === "string" && validKeys.has(key),
             );
 
-            setNewRecordKeys(new Set(cleanedKeys));
+            applyNewRecordKeys(new Set(cleanedKeys));
 
             if (cleanedKeys.length !== parsedKeys.length) {
               await AsyncStorage.setItem(
                 NEW_RECORD_KEYS_STORAGE_KEY,
                 JSON.stringify(cleanedKeys),
               );
+              lastNewRecordKeysRawRef.current = JSON.stringify(cleanedKeys);
             }
 
             return;
           }
         }
 
-        setNewRecordKeys(new Set());
+        applyNewRecordKeys(new Set());
       } catch (error) {
         console.warn(
           "No se pudo cargar el estado de registros nuevos del mapa:",
           error,
         );
-        setNewRecordKeys(new Set());
+        applyNewRecordKeys(new Set());
       }
     } catch (error) {
       console.error("Error cargando registros para el mapa:", error);
