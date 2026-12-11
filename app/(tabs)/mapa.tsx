@@ -21,6 +21,8 @@ import { useFocusEffect } from "expo-router";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { useAppDialog } from "@/hooks/use-app-dialog";
+import { useColors } from "@/hooks/use-colors";
+import type { ThemeColorPalette } from "@/constants/theme";
 import { MaterialIcons } from "@expo/vector-icons";
 
 type Coordinate = {
@@ -163,6 +165,9 @@ function buildUpdatedLine(
 
 export default function MapaScreen() {
   const { showDialog } = useAppDialog();
+  // D2: colores del tema (claro/oscuro) en vez de blancos fijos.
+  const colors = useColors();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const mapRef = useRef<MapView | null>(null);
 
   const [records, setRecords] = useState<CsvRecord[]>([]);
@@ -321,13 +326,34 @@ export default function MapaScreen() {
     return records.filter((record) => record.plate === selectedPlate);
   }, [records, selectedPlate]);
 
+  // D9: agrupar de verdad por coordenadas cercanas: cada registro se une
+  // al primer grupo cuya coordenada esté a <= NEARBY_RADIUS_METERS; si no
+  // hay ninguno, abre grupo propio. Antes cada registro era su propio
+  // grupo (key por fila) y el concepto CoordinateGroup no agrupaba nada.
   const groups = useMemo<CoordinateGroup[]>(
-    () =>
-      filteredRecords.map((record) => ({
-        key: `${record.rowIndex}`,
-        coordinate: record.coordinate,
-        records: [record],
-      })),
+    () => {
+      const grouped: CoordinateGroup[] = [];
+
+      for (const record of filteredRecords) {
+        const existing = grouped.find(
+          (group) =>
+            distanceInMeters(group.coordinate, record.coordinate) <=
+            NEARBY_RADIUS_METERS,
+        );
+
+        if (existing) {
+          existing.records.push(record);
+        } else {
+          grouped.push({
+            key: `${record.rowIndex}`,
+            coordinate: record.coordinate,
+            records: [record],
+          });
+        }
+      }
+
+      return grouped;
+    },
     [filteredRecords],
   );
 
@@ -473,24 +499,14 @@ export default function MapaScreen() {
   };
 
   const handleMarkerPress = (group: CoordinateGroup) => {
-    const tappedRecord = group.records[0];
-
-    const nearbyRecords = filteredRecords.filter(
-      (record) =>
-        distanceInMeters(tappedRecord.coordinate, record.coordinate) <=
-        NEARBY_RADIUS_METERS,
-    );
-
-    if (nearbyRecords.length === 1) {
-      startEditing(tappedRecord);
+    // D9: el grupo ya trae los registros cercanos (mismo radio que el
+    // useMemo); no hace falta recalcularlos desde filteredRecords.
+    if (group.records.length === 1) {
+      startEditing(group.records[0]);
       return;
     }
 
-    setSelectionGroup({
-      key: `${tappedRecord.rowIndex}`,
-      coordinate: tappedRecord.coordinate,
-      records: nearbyRecords,
-    });
+    setSelectionGroup(group);
   };
 
   const startEditing = (record: CsvRecord) => {
@@ -690,7 +706,7 @@ export default function MapaScreen() {
                 }
               }}
               placeholder="Buscar matrícula..."
-              placeholderTextColor="#777"
+              placeholderTextColor={colors.muted}
               autoCapitalize="characters"
               autoCorrect={false}
               style={styles.searchInput}
@@ -810,7 +826,9 @@ export default function MapaScreen() {
                   image={
                     mapLatitudeDelta <= MARKER_CLOSE_ZOOM_LATITUDE_DELTA
                       ? require("../../assets/images/map-marker-pin.png")
-                      : newRecordKeys.has(getRecordKey(group.records[0]))
+                      : group.records.some((record) =>
+                          newRecordKeys.has(getRecordKey(record)),
+                        )
                         ? require("../../assets/images/map-marker-bullet-last.png")
                         : require("../../assets/images/map-marker-bullet.png")
                   }
@@ -857,7 +875,7 @@ export default function MapaScreen() {
             }
             style={styles.mapTypeButton}
           >
-            <MaterialIcons name="layers" size={24} color="#333" />
+            <MaterialIcons name="layers" size={24} color={colors.foreground} />
           </Pressable>
         )}
       </View>
@@ -917,10 +935,10 @@ export default function MapaScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#fff",
+    backgroundColor: colors.surface,
     borderRadius: 12,
     overflow: "hidden",
   },
@@ -932,12 +950,12 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 24,
     fontWeight: "700",
-    color: "#111",
+    color: colors.foreground,
   },
   subtitle: {
     marginTop: 2,
     fontSize: 13,
-    color: "#666",
+    color: colors.muted,
   },
   searchContainer: {
     zIndex: 10,
@@ -948,9 +966,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     borderWidth: 1,
-    borderColor: "#ccc",
+    borderColor: colors.border,
     borderRadius: 10,
-    backgroundColor: "#fff",
+    backgroundColor: colors.background,
   },
   searchInput: {
     flex: 1,
@@ -968,7 +986,7 @@ const styles = StyleSheet.create({
   clearButtonText: {
     fontSize: 28,
     lineHeight: 30,
-    color: "#777",
+    color: colors.muted,
   },
   suggestions: {
     position: "absolute",
@@ -976,9 +994,9 @@ const styles = StyleSheet.create({
     right: 12,
     top: 53,
     maxHeight: 220,
-    backgroundColor: "#fff",
+    backgroundColor: colors.background,
     borderWidth: 1,
-    borderColor: "#ccc",
+    borderColor: colors.border,
     borderRadius: 10,
     overflow: "hidden",
     elevation: 6,
@@ -994,12 +1012,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#ddd",
+    borderBottomColor: colors.border,
   },
   suggestionText: {
     fontSize: 16,
     fontWeight: "600",
-    color: "#111",
+    color: colors.foreground,
   },
   allButton: {
     alignSelf: "flex-start",
@@ -1007,20 +1025,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 5,
     borderRadius: 8,
-    backgroundColor: "#eee",
+    backgroundColor: colors.border,
   },
   allButtonText: {
     fontSize: 13,
-    color: "#333",
+    color: colors.foreground,
     fontWeight: "600",
   },
   editBar: {
     zIndex: 10,
     paddingHorizontal: 12,
     paddingBottom: 8,
-    backgroundColor: "#fff",
+    backgroundColor: colors.background,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#ccc",
+    borderBottomColor: colors.border,
   },
   editInfo: {
     marginBottom: 8,
@@ -1028,12 +1046,12 @@ const styles = StyleSheet.create({
   editTitle: {
     fontSize: 16,
     fontWeight: "700",
-    color: "#111",
+    color: colors.foreground,
   },
   editCoordinates: {
     marginTop: 2,
     fontSize: 13,
-    color: "#555",
+    color: colors.muted,
   },
   editActions: {
     flexDirection: "row",
@@ -1047,10 +1065,10 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   cancelButton: {
-    backgroundColor: "#eee",
+    backgroundColor: colors.border,
   },
   cancelButtonText: {
-    color: "#222",
+    color: colors.foreground,
     fontWeight: "600",
   },
   saveButton: {
@@ -1071,7 +1089,7 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 10,
-    backgroundColor: "#fff",
+    backgroundColor: colors.background,
     alignItems: "center",
     justifyContent: "center",
     elevation: 4,
@@ -1092,12 +1110,12 @@ const styles = StyleSheet.create({
   emptyTitle: {
     fontSize: 18,
     fontWeight: "700",
-    color: "#222",
+    color: colors.foreground,
     marginBottom: 6,
   },
   emptyText: {
     textAlign: "center",
-    color: "#666",
+    color: colors.muted,
     fontSize: 14,
   },
   modalBackdrop: {
@@ -1108,7 +1126,7 @@ const styles = StyleSheet.create({
   },
   modalCard: {
     maxHeight: "75%",
-    backgroundColor: "#fff",
+    backgroundColor: colors.background,
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
     padding: 18,
@@ -1116,37 +1134,37 @@ const styles = StyleSheet.create({
   modalTitle: {
     fontSize: 20,
     fontWeight: "700",
-    color: "#111",
+    color: colors.foreground,
   },
   modalSubtitle: {
     marginTop: 4,
     marginBottom: 12,
-    color: "#666",
+    color: colors.muted,
     fontSize: 13,
   },
   recordItem: {
     paddingVertical: 12,
     paddingHorizontal: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#ddd",
+    borderBottomColor: colors.border,
     borderRadius: 8,
   },
   recordItemSelected: {
-    backgroundColor: "#FFF0F0",
+    backgroundColor: `${colors.error}1A`,
     borderWidth: 1,
-    borderColor: "#FF3B30",
+    borderColor: colors.error,
   },
   recordPlate: {
     fontSize: 16,
     fontWeight: "700",
-    color: "#111",
+    color: colors.foreground,
   },
   recordPlateSelected: {
-    color: "#FF3B30",
+    color: colors.error,
   },
   recordDetails: {
     marginTop: 3,
-    color: "#666",
+    color: colors.muted,
     fontSize: 13,
   },
   modalClose: {
@@ -1154,12 +1172,12 @@ const styles = StyleSheet.create({
     marginBottom: 16,
     minHeight: 44,
     borderRadius: 9,
-    backgroundColor: "#eee",
+    backgroundColor: colors.border,
     alignItems: "center",
     justifyContent: "center",
   },
   modalCloseText: {
-    color: "#222",
+    color: colors.foreground,
     fontWeight: "600",
   },
 });
