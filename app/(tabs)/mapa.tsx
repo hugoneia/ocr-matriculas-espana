@@ -44,6 +44,9 @@ type CsvRecord = {
   coordinatesText: string;
   coordinate: Coordinate;
   place: string;
+  // A9: sexta columna IS_HOME ("SI"/"NO", "NO" si no existe). Se conserva
+  // al reescribir la línea tras arrastrar un marcador.
+  isHome: string;
 };
 
 type CoordinateGroup = {
@@ -89,7 +92,8 @@ function parseCoordinate(value: string): Coordinate | null {
 function parseCsvLine(line: string, rowIndex: number): CsvRecord | null {
   // Parser compartido con Registros y Cámara (C4): antes esta variante
   // solo aceptaba cinco columnas y rechazaba las filas exportadas con
-  // IS_HOME; ahora las acepta (la sexta columna se ignora aquí).
+  // IS_HOME; ahora las acepta y la sexta columna se guarda en el registro
+  // (A9) para conservarla al reescribir la línea.
   const parsed = parseDetectionCsvRow(line);
 
   if (!parsed) {
@@ -111,6 +115,7 @@ function parseCsvLine(line: string, rowIndex: number): CsvRecord | null {
     coordinatesText: parsed.rawCoordinates.trim(),
     coordinate,
     place: parsed.rawPlace.trim(),
+    isHome: parsed.rawHome.trim().toUpperCase(),
   };
 }
 
@@ -153,6 +158,9 @@ function buildUpdatedLine(
     time: record.time,
     coordinates: `${coordinate.latitude},${coordinate.longitude}`,
     place: record.place,
+    // A9: conservar IS_HOME=SI al arrastrar; sin sexta columna (o NO)
+    // el serializador no la escribe, como antes.
+    ...(record.isHome === "SI" ? { home: "SI" } : {}),
   });
 }
 
