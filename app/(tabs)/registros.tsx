@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
-import { ActivityIndicator, DeviceEventEmitter, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, DeviceEventEmitter, Linking, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import { File, Paths } from 'expo-file-system';
@@ -9,7 +9,7 @@ import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from 'expo-router';
 
 import { ScreenContainer } from '@/components/screen-container';
-import { AppDialogOverlay } from '@/components/app-dialog-overlay';
+import { ManualEntryModal } from '@/components/manual-entry-modal';
 import { useColors } from '@/hooks/use-colors';
 import type { ThemeColorPalette } from '@/constants/theme';
 import { useAppDialog } from '@/hooks/use-app-dialog';
@@ -21,7 +21,14 @@ import {
   toggleHomeRecord,
   type HomeRecordState,
 } from '@/utils/home-records';
-import { parseDetectionCsvRow } from '@/utils/detection-csv';
+import { isValidSpanishPlate } from '@/lib/license-plate';
+import { getDetectionRecordKey } from '@/lib/record-key';
+import { normalizeDecimalCommas } from '@/lib/spanish-format';
+import { parseStoredDetections, type StoredDetection } from '@/lib/stored-detections';
+import {
+  parseDetectionCsvRow,
+  serializeDetectionCsvRow,
+} from '@/utils/detection-csv';
 import {
   IMPORTED_PLATES_STORAGE_KEY,
   normalizeImportedPlates,
@@ -49,47 +56,6 @@ interface ScannedPlate {
   rowIndex: number;
   recordId: string;
   isHome: boolean;
-}
-
-function getManualRecordKey(record: Pick<ScannedPlate, 'plate' | 'date' | 'time'>): string {
-  return [record.plate.trim().toUpperCase(), record.date.trim(), record.time.trim()].join('|');
-}
-
-interface StoredDetection {
-  plate: string;
-  timestamp?: number;
-  manual?: boolean;
-}
-
-function parseStoredDetections(rawValue: string | null): StoredDetection[] {
-  if (!rawValue) return [];
-
-  try {
-    const parsed = JSON.parse(rawValue);
-    if (!Array.isArray(parsed)) return [];
-
-    return parsed.reduce<StoredDetection[]>((entries, entry) => {
-      const plate = typeof entry === 'string' ? entry : entry?.plate;
-      const timestamp =
-        typeof entry === 'object' && typeof entry?.timestamp === 'number'
-          ? entry.timestamp
-          : undefined;
-      const manual = typeof entry === 'object' && entry?.manual === true;
-
-      if (typeof plate === 'string' && plate.trim()) {
-        entries.push({
-          plate: plate.trim().toUpperCase(),
-          timestamp,
-          ...(manual ? { manual: true } : {}),
-        });
-      }
-
-      return entries;
-    }, []);
-  } catch (error) {
-    console.error('Error parsing stored detections:', error);
-    return [];
-  }
 }
 
 function parseSpanishDateTimeToTimestamp(date: string, time: string): number | null {
@@ -171,7 +137,10 @@ export default function RegistrosScreen() {
     const subscription = DeviceEventEmitter.addListener(
       "imported-plates-updated",
       () => {
-        void loadImportedPlates();
+        // C9: mismo catch que en el useFocusEffect de arriba.
+        void loadImportedPlates().catch((error) => {
+          console.error('Error loading imported plates:', error);
+        });
         void loadScannedPlates();
       },
     );
@@ -260,10 +229,10 @@ export default function RegistrosScreen() {
 
       const platesData = dataLines
         .map((line, rowIndex) => {
-          const match = line.match(/^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?(?:,([^,]*))?$/);
-          if (!match) return null;
+          const parsedRow = parseDetectionCsvRow(line);
+          if (!parsedRow) return null;
 
-          const [, rawPlate = '', rawDate = '', rawTime = '', rawCoordinates = ''] = match;
+          const { rawPlate, rawDate, rawTime, rawCoordinates } = parsedRow;
           const [rawLatitude = '', rawLongitude = ''] = rawCoordinates.split(',');
           const plate = rawPlate.trim().toUpperCase();
           const latitude = rawLatitude.trim();
@@ -286,7 +255,7 @@ export default function RegistrosScreen() {
         .filter((item): item is ScannedPlate => item !== null)
         .map((item) => ({
           ...item,
-          manual: manualRecordKeys.includes(getManualRecordKey(item)),
+          manual: manualRecordKeys.includes(getDetectionRecordKey(item)),
         }))
         .filter((item) => item.manual || item.plate in importedStore)
         .reverse();
@@ -322,7 +291,7 @@ export default function RegistrosScreen() {
     const date = manualDate.trim();
     const time = manualTime.trim();
 
-    if (!/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(plate)) {
+    if (!isValidSpanishPlate(plate)) {
       showDialog({
         title: 'Matrícula no válida',
         message: 'Introduce una matrícula española válida con 4 números y 3 letras.',
@@ -331,8 +300,8 @@ export default function RegistrosScreen() {
       return;
     }
 
-    // Se aplica la misma normalización de comas decimales que en Ajustes.
-    const normalizedCoordinates = manualCoordinates.replace(/(\d),(\d)/g, '$1.$2').trim();
+    // Misma normalización de comas decimales que en Ajustes.
+    const normalizedCoordinates = normalizeDecimalCommas(manualCoordinates).trim();
     const coordinateParts = normalizedCoordinates.split(',');
 
     if (coordinateParts.length !== 2 ||
@@ -373,7 +342,7 @@ export default function RegistrosScreen() {
       return;
     }
 
-    const recordKey = getManualRecordKey({ plate, date, time });
+    const recordKey = getDetectionRecordKey({ plate, date, time });
     const canonicalCoordinates = `${latitudeNumber},${longitudeNumber}`;
     const platesFile = getPlatesFile();
 
@@ -396,12 +365,12 @@ export default function RegistrosScreen() {
 
       const existingRows = existingLines.slice(1);
       const duplicate = existingRows.some((line) => {
-        const match = line.match(/^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?$/);
+        const parsedRow = parseDetectionCsvRow(line);
         return Boolean(
-          match &&
-          match[1].trim().toUpperCase() === plate &&
-          match[2].trim() === date &&
-          match[3].trim() === time
+          parsedRow &&
+          parsedRow.rawPlate.trim().toUpperCase() === plate &&
+          parsedRow.rawDate.trim() === date &&
+          parsedRow.rawTime.trim() === time,
         );
       });
 
@@ -435,7 +404,13 @@ export default function RegistrosScreen() {
       );
 
       const header = existingLines[0] || 'MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR';
-      const newRow = `${plate},${date},${time},"${canonicalCoordinates}",OK`;
+      const newRow = serializeDetectionCsvRow({
+        plate,
+        date,
+        time,
+        coordinates: canonicalCoordinates,
+        place: 'OK',
+      });
       // Fase 2 (B1): append en vez de reescribir todo el CSV. Las filas
       // existentes ya se leyeron para el control de duplicados y no se
       // vuelven a escribir; si el archivo solo tenía la cabecera (o no
@@ -521,13 +496,13 @@ export default function RegistrosScreen() {
         .filter((line) => line.trim() !== '');
       const rows = lines.slice(1);
       const line = rows[item.rowIndex];
-      const match = line?.match(/^([^,]*),([^,]*),([^,]*),"([^"]*)"/);
+      const parsedRow = line ? parseDetectionCsvRow(line) : null;
 
       if (
-        !match ||
-        match[1].trim().replace(/"/g, '').toUpperCase() !== item.plate ||
-        match[2].trim().replace(/"/g, '') !== item.date ||
-        match[3].trim().replace(/"/g, '') !== item.time
+        !parsedRow ||
+        parsedRow.rawPlate.trim().replace(/"/g, '').toUpperCase() !== item.plate ||
+        parsedRow.rawDate.trim().replace(/"/g, '') !== item.date ||
+        parsedRow.rawTime.trim().replace(/"/g, '') !== item.time
       ) {
         showDialog({
           title: 'Domicilio',
@@ -695,7 +670,13 @@ export default function RegistrosScreen() {
         const place = rawPlace.trim().replace(/"/g, '') || 'OK';
 
         importedRows.push({
-          row: `${plate},${date},${time},"${latitude},${longitude}",${place}`,
+          row: serializeDetectionCsvRow({
+            plate,
+            date,
+            time,
+            coordinates: `${latitude},${longitude}`,
+            place,
+          }),
           isHome: rawHome.trim().replace(/"/g, '').toUpperCase() === 'SI',
           plate,
         });
@@ -922,16 +903,16 @@ export default function RegistrosScreen() {
               const homeStatesBeforeDelete = normalizeHomeRecordStates(rawHomeStates, dataLines);
 
               const targetIndex = dataLines.findIndex((line) => {
-                const match = line.match(/^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?$/);
-                if (!match) return false;
+                const parsedRow = parseDetectionCsvRow(line);
+                if (!parsedRow) return false;
 
-                const [, rawPlate = '', rawDate = '', rawTime = '', rawCoordinates = ''] = match;
-                const [rawLatitude = '', rawLongitude = ''] = rawCoordinates.split(',');
+                const [rawLatitude = '', rawLongitude = ''] =
+                  parsedRow.rawCoordinates.split(',');
 
                 return (
-                  rawPlate.trim().toUpperCase() === item.plate &&
-                  rawDate.trim() === item.date &&
-                  rawTime.trim() === item.time &&
+                  parsedRow.rawPlate.trim().toUpperCase() === item.plate &&
+                  parsedRow.rawDate.trim() === item.date &&
+                  parsedRow.rawTime.trim() === item.time &&
                   rawLatitude.trim() === item.latitude &&
                   rawLongitude.trim() === item.longitude
                 );
@@ -1091,7 +1072,7 @@ export default function RegistrosScreen() {
 
 
               if (item.manual) {
-                const recordKey = getManualRecordKey(item);
+                const recordKey = getDetectionRecordKey(item);
 
                 try {
                   const rawManualKeys = await AsyncStorage.getItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
@@ -1312,110 +1293,23 @@ export default function RegistrosScreen() {
         </View>
       </ScrollView>
 
-      <Modal
+      <ManualEntryModal
         visible={showManualEntryModal}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setShowManualEntryModal(false)}
-      >
-        <KeyboardAvoidingView
-          style={styles.modalOverlay}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          keyboardVerticalOffset={24}
-        >
-          <ScrollView
-            contentContainerStyle={styles.modalScrollContent}
-            keyboardShouldPersistTaps="handled"
-          >
-            <View style={styles.modalContent}>
-              <Text style={styles.modalTitleText}>Añadir registro manual</Text>
-
-              <Text style={styles.inputLabel}>Matrícula:</Text>
-              <TextInput
-                style={[
-                  styles.textInput,
-                  manualPlate.trim().length > 0 &&
-                  !/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(manualPlate.trim().toUpperCase())
-                    ? styles.textInputInvalid
-                    : manualPlate.trim().length > 0 &&
-                        manualPlate.trim().toUpperCase() in importedPlates
-                      ? styles.textInputInRegistry
-                      : manualPlate.trim().length > 0
-                        ? styles.textInputValid
-                        : null,
-                ]}
-                value={manualPlate}
-                onChangeText={(value) => setManualPlate(value.toUpperCase())}
-                placeholder="Ej.: 1234 BCD"
-                autoCapitalize="characters"
-                autoCorrect={false}
-                maxLength={7}
-              />
-
-              {manualPlate.trim().length > 0 &&
-                !/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(manualPlate.trim().toUpperCase()) && (
-                  <Text style={styles.validationErrorText}>
-                    Introduce 4 números y 3 letras válidas.
-                  </Text>
-                )}
-
-              {/^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/.test(manualPlate.trim().toUpperCase()) &&
-                !(manualPlate.trim().toUpperCase() in importedPlates) && (
-                  <Text style={styles.validationWarningText}>
-                    Esta matrícula no figura en el registro importado. Puedes continuar y guardar la detección manual.
-                  </Text>
-                )}
-
-              <Text style={styles.inputLabel}>Coordenadas GPS (latitud,longitud):</Text>
-              <TextInput
-                style={styles.textInput}
-                value={manualCoordinates}
-                onChangeText={setManualCoordinates}
-                placeholder="40.340719,-3.666870"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              <Text style={styles.modalHelpText}>
-                También se admiten comas decimales españolas.
-              </Text>
-
-              <Text style={styles.inputLabel}>Fecha (DD/MM/AAAA):</Text>
-              <TextInput
-                style={styles.textInput}
-                value={manualDate}
-                onChangeText={setManualDate}
-                placeholder="DD/MM/AAAA"
-                keyboardType="numbers-and-punctuation"
-              />
-
-              <Text style={styles.inputLabel}>Hora (HH:mm:ss):</Text>
-              <TextInput
-                style={styles.textInput}
-                value={manualTime}
-                onChangeText={setManualTime}
-                placeholder="HH:mm:ss"
-                keyboardType="numbers-and-punctuation"
-              />
-
-              <View style={styles.modalButtonsRow}>
-                <TouchableOpacity
-                  style={[styles.modalButton, styles.modalButtonCancel]}
-                  onPress={() => setShowManualEntryModal(false)}
-                >
-                  <Text style={styles.modalButtonText}>Cancelar</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.modalButton, styles.modalButtonSave]}
-                  onPress={() => void handleSaveManualEntry()}
-                >
-                  <Text style={styles.modalButtonText}>Guardar</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </ScrollView>
-        </KeyboardAvoidingView>
-        <AppDialogOverlay dialog={dialog} onClose={closeDialog} />
-      </Modal>
+        plate={manualPlate}
+        coordinates={manualCoordinates}
+        date={manualDate}
+        time={manualTime}
+        isPlateInRegistry={manualPlate.trim().toUpperCase() in importedPlates}
+        onPlateChange={setManualPlate}
+        onCoordinatesChange={setManualCoordinates}
+        onDateChange={setManualDate}
+        onTimeChange={setManualTime}
+        onClose={() => setShowManualEntryModal(false)}
+        onSave={() => void handleSaveManualEntry()}
+        colors={colors}
+        dialog={dialog}
+        onCloseDialog={closeDialog}
+      />
     </ScreenContainer>
   );
 }
@@ -1445,21 +1339,4 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   plateTextInRegistry: { color: colors.error },
   plateSubText: { fontSize: 12, color: colors.muted, marginTop: 2 },
   emptyText: { fontSize: 14, color: colors.muted, fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
-  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', paddingHorizontal: 20 },
-  modalScrollContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: 24 },
-  modalContent: { backgroundColor: colors.background, borderRadius: 12, padding: 20, width: '100%', maxWidth: 400, alignSelf: 'center' },
-  modalTitleText: { fontSize: 18, fontWeight: 'bold', marginBottom: 16, textAlign: 'center', color: colors.foreground },
-  inputLabel: { fontSize: 14, fontWeight: '600', color: colors.foreground, marginBottom: 6 },
-  textInput: { borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: colors.background, color: '#007AFF' },
-  textInputValid: { borderColor: colors.success },
-  textInputInvalid: { borderColor: colors.error },
-  textInputInRegistry: { borderColor: colors.warning },
-  validationErrorText: { color: colors.error, fontSize: 13, marginTop: -10, marginBottom: 12 },
-  validationWarningText: { color: colors.warning, fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 12 },
-  modalHelpText: { color: colors.muted, fontSize: 12, marginTop: -10, marginBottom: 12 },
-  modalButtonsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
-  modalButton: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center', marginHorizontal: 6 },
-  modalButtonCancel: { backgroundColor: colors.muted },
-  modalButtonSave: { backgroundColor: '#007AFF' },
-  modalButtonText: { color: 'white', fontSize: 16, fontWeight: '600' },
 });
