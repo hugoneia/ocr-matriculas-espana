@@ -7,7 +7,7 @@ import TextRecognition from '@react-native-ml-kit/text-recognition';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
 import { DeviceMotion } from 'expo-sensors';
-import * as MediaLibrary from 'expo-media-library';
+import * as MediaLibrary from 'expo-media-library/legacy';
 import Constants from 'expo-constants';
 import { useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -1345,7 +1345,7 @@ console.error('Error during scan:', error);
       {cameraEnabled && isScreenFocused && isAppActive && (
         <CameraView
           ref={cameraRef}
-          style={StyleSheet.absoluteFillObject}
+          style={StyleSheet.absoluteFill}
           zoom={ZOOM_PRESETS[zoomIndex]}
           enableTorch={isTorchOn}
           onCameraReady={() => {
@@ -1591,7 +1591,7 @@ const styles = StyleSheet.create({
     textShadowRadius: 3,
   },
   cameraActivationOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     zIndex: 200,
     elevation: 20,
     backgroundColor: 'rgba(0,0,0,0.96)',
@@ -1610,8 +1610,8 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: 14,
   },
-  overlayContainer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent' },
-  overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
+  overlayContainer: { ...StyleSheet.absoluteFill, backgroundColor: 'transparent' },
+  overlay: { ...StyleSheet.absoluteFill, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
   focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: FOCUS_FRAME_PORTRAIT_HEIGHT, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
   focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
   statusBadges: { position: 'absolute', top: 14, left: 16, flexDirection: 'row', alignItems: 'center', gap: 8, zIndex: 100 },
