@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { parseDetectionCsvRow } from '../utils/detection-csv';
+import {
+  parseDetectionCsvRow,
+  serializeDetectionCsvRow,
+} from '../utils/detection-csv';
 
 describe('parseDetectionCsvRow', () => {
   it('acepta CSV original de cinco columnas', () => {
@@ -44,5 +47,52 @@ describe('parseDetectionCsvRow', () => {
 
   it('rechaza filas que no siguen el formato esperado', () => {
     expect(parseDetectionCsvRow('fila incorrecta')).toBeNull();
+  });
+});
+
+describe('serializeDetectionCsvRow', () => {
+  it('escribe filas de cinco columnas con las coordenadas entrecomilladas', () => {
+    expect(
+      serializeDetectionCsvRow({
+        plate: '1234ABC',
+        date: '01/10/2026',
+        time: '10:15:00',
+        coordinates: '40.4168,-3.7038',
+        place: 'OK',
+      }),
+    ).toBe('1234ABC,01/10/2026,10:15:00,"40.4168,-3.7038",OK');
+  });
+
+  it('añade IS_HOME como sexta columna cuando se indica', () => {
+    expect(
+      serializeDetectionCsvRow({
+        plate: '1234ABC',
+        date: '01/10/2026',
+        time: '10:15:00',
+        coordinates: '40.4168,-3.7038',
+        place: 'OK',
+        home: 'SI',
+      }),
+    ).toBe('1234ABC,01/10/2026,10:15:00,"40.4168,-3.7038",OK,SI');
+  });
+
+  it('hace round-trip con parseDetectionCsvRow', () => {
+    const line = serializeDetectionCsvRow({
+      plate: '5678BCD',
+      date: '02/10/2026',
+      time: '11:20:00',
+      coordinates: '40.4000,-3.7000',
+      place: 'OK',
+      home: 'NO',
+    });
+
+    expect(parseDetectionCsvRow(line)).toEqual({
+      rawPlate: '5678BCD',
+      rawDate: '02/10/2026',
+      rawTime: '11:20:00',
+      rawCoordinates: '40.4000,-3.7000',
+      rawPlace: 'OK',
+      rawHome: 'NO',
+    });
   });
 });

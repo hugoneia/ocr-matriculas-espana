@@ -1,3 +1,8 @@
+import {
+  parseDetectionCsvRow,
+  serializeDetectionCsvRow,
+} from './detection-csv';
+
 export interface HomeRecordIdentity {
   plate: string;
   date: string;
@@ -188,23 +193,19 @@ export function appendHomeColumnToCsv(content: string, states: HomeRecordState[]
 
   const outputRows = lines.slice(1).map((line, index) => {
     // Aceptar las cinco columnas internas y las seis de una exportación previa.
-    const match = line.match(
-      /^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?(?:,([^,]*))?$/,
-    );
+    const parsedRow = parseDetectionCsvRow(line);
 
-    if (!match) return line;
-
-    const [
-      ,
-      plate = '',
-      date = '',
-      time = '',
-      coordinates = '',
-      place = 'OK',
-    ] = match;
+    if (!parsedRow) return line;
 
     const homeValue = states[index]?.isHome === true ? 'SI' : 'NO';
-    return `${plate},${date},${time},"${coordinates}",${place},${homeValue}`;
+    return serializeDetectionCsvRow({
+      plate: parsedRow.rawPlate,
+      date: parsedRow.rawDate,
+      time: parsedRow.rawTime,
+      coordinates: parsedRow.rawCoordinates,
+      place: parsedRow.rawPlace,
+      home: homeValue,
+    });
   });
 
   return [headerColumns.join(','), ...outputRows].join('\n') + '\n';

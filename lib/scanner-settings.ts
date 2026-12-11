@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { parseSpanishDecimal } from '@/lib/spanish-format';
+
 export const SCANNER_SETTINGS_STORAGE_KEY = 'scanner_operational_settings';
 
 export interface ScannerSettings {
@@ -20,7 +22,7 @@ export const DEFAULT_SCANNER_SETTINGS: ScannerSettings = {
 
 function toValidSeconds(value: unknown, fallback: number) {
   // Acepta la coma decimal española ("0,5") además del punto.
-  const numberValue = typeof value === 'number' ? value : Number(typeof value === 'string' ? value.replace(',', '.') : value);
+  const numberValue = parseSpanishDecimal(value);
   return Number.isFinite(numberValue) && numberValue > 0 && numberValue <= 3_600 ? numberValue : fallback;
 }
 
