@@ -124,7 +124,14 @@ function RootLayoutContent() {
         "[OCR][CSV-DIAG] cola pendiente al montar:",
         pending ? `${pending.name} (${pending.uri})` : "vacía",
       );
-      setPendingCsv(pending);
+      // No sobrescribir un CSV ya en curso: el efecto del intent puede
+      // haber encolado uno nuevo mientras se leía la cola (arranque en
+      // frío); un setPendingCsv(null) borraría el diálogo pendiente.
+      if (queuedShareRef.current != null || shownShareRef.current != null) {
+        console.log("[OCR][CSV-DIAG] cola al montar ignorada: ya hay un CSV en curso");
+        return;
+      }
+      setPendingCsv((prev) => pending ?? prev);
     }).catch((error) => {
       console.error("[OCR][CSV-DIAG] no se pudo recuperar la cola pendiente:", error);
     });
