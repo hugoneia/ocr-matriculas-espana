@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
 import { ActivityIndicator, DeviceEventEmitter, FlatList, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -142,6 +142,16 @@ export default function RegistrosScreen() {
   const [manualDate, setManualDate] = useState('');
   const [manualTime, setManualTime] = useState('');
 
+  // Fase 2 (B6): caché en memoria de la última carga al enfocar. Si el CSV
+  // y los datos de AsyncStorage no cambiaron, no se re-parsea ni se
+  // re-escribe estado. undefined = aún no cargado.
+  const lastCsvContentRef = useRef<string | null | undefined>(undefined);
+  const lastImportedRawRef = useRef<string | null | undefined>(undefined);
+  const lastManualKeysRawRef = useRef<string | null | undefined>(undefined);
+  const lastHomeStatesRawRef = useRef<string | null | undefined>(undefined);
+  const lastPlatesJsonRef = useRef<string | null>(null);
+  const lastImportedPlatesJsonRef = useRef<string | null>(null);
+
   useFocusEffect(
     useCallback(() => {
       void loadImportedPlates().catch((error) => {
@@ -165,22 +175,54 @@ export default function RegistrosScreen() {
   }, []);
 
   const loadImportedPlates = async () => {
-    setImportedPlates(normalizeImportedPlates(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY)));
+    const rawValue = await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY);
+    // Fase 2 (B6): no re-escribir el estado si el registro no cambió.
+    const normalized = normalizeImportedPlates(rawValue);
+    const normalizedJson = JSON.stringify(normalized);
+    if (normalizedJson === lastImportedPlatesJsonRef.current) return;
+    lastImportedPlatesJsonRef.current = normalizedJson;
+    setImportedPlates(normalized);
   };
 
   const loadScannedPlates = async () => {
     try {
       const platesFile = getPlatesFile();
-      if (!(await platesFile.info()).exists) {
+      const fileExists = (await platesFile.info()).exists;
+      const csvContent = fileExists ? await platesFile.text() : null;
+      const importedRaw = await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY);
+      const rawManualKeys = await AsyncStorage.getItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
+      const rawStates = await AsyncStorage.getItem(HOME_RECORDS_STORAGE_KEY);
+
+      // Fase 2 (B6): si ninguna fuente cambió desde la última carga, no
+      // re-parsear el CSV ni re-escribir estado. Las mutaciones (entrada
+      // manual, borrado, domicilio, importación) cambian alguna fuente y
+      // la siguiente carga procede. El evento imported-plates-updated ya
+      // recarga al importar.
+      if (
+        lastPlatesJsonRef.current !== null &&
+        csvContent === lastCsvContentRef.current &&
+        importedRaw === lastImportedRawRef.current &&
+        rawManualKeys === lastManualKeysRawRef.current &&
+        rawStates === lastHomeStatesRawRef.current
+      ) {
+        return;
+      }
+
+      lastCsvContentRef.current = csvContent;
+      lastImportedRawRef.current = importedRaw;
+      lastManualKeysRawRef.current = rawManualKeys;
+      lastHomeStatesRawRef.current = rawStates;
+
+      if (!fileExists || csvContent === null) {
+        lastPlatesJsonRef.current = '[]';
         setScannedPlates([]);
         return;
       }
 
-      const importedStore = normalizeImportedPlates(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
+      const importedStore = normalizeImportedPlates(importedRaw);
       let manualRecordKeys: string[] = [];
 
       try {
-        const rawManualKeys = await AsyncStorage.getItem(MANUAL_RECORD_KEYS_STORAGE_KEY);
         const parsedManualKeys = rawManualKeys ? JSON.parse(rawManualKeys) : [];
         if (Array.isArray(parsedManualKeys)) {
           manualRecordKeys = parsedManualKeys.filter(
@@ -191,7 +233,7 @@ export default function RegistrosScreen() {
         console.warn('No se pudieron leer las marcas de registros manuales:', error);
       }
 
-      const csvLines = (await platesFile.text())
+      const csvLines = csvContent
         .replace(/^\uFEFF/, '')
         .replace(/\r\n/g, '\n')
         .split('\n')
@@ -200,9 +242,13 @@ export default function RegistrosScreen() {
 
       let homeStates: HomeRecordState[] = [];
       try {
-        const rawStates = await AsyncStorage.getItem(HOME_RECORDS_STORAGE_KEY);
         homeStates = normalizeHomeRecordStates(rawStates, dataLines);
-        await AsyncStorage.setItem(HOME_RECORDS_STORAGE_KEY, JSON.stringify(homeStates));
+        // Fase 2 (B6): solo persistir las marcas reconciliadas si cambiaron.
+        const normalizedStatesJson = JSON.stringify(homeStates);
+        if (normalizedStatesJson !== rawStates) {
+          await AsyncStorage.setItem(HOME_RECORDS_STORAGE_KEY, normalizedStatesJson);
+          lastHomeStatesRawRef.current = normalizedStatesJson;
+        }
       } catch (error) {
         console.warn('No se pudieron reconciliar las marcas de domicilio:', error);
       }
@@ -240,6 +286,10 @@ export default function RegistrosScreen() {
         .filter((item) => item.manual || item.plate in importedStore)
         .reverse();
 
+      // Fase 2 (B6): no re-escribir el estado si la lista no cambió.
+      const platesJson = JSON.stringify(platesData);
+      if (platesJson === lastPlatesJsonRef.current) return;
+      lastPlatesJsonRef.current = platesJson;
       setScannedPlates(platesData);
     } catch (error) {
       console.error('Error loading scanned plates:', error);
