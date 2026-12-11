@@ -697,6 +697,20 @@ export default function AjustesScreen() {
     void saveNotificationSettings({ ...notificationRules, [plate]: { ...current, active: !current.active } }, globalNotificationsActive);
   };
 
+  // Reordenar alertas con ▲/▼: el orden es solo organizativo (la detección
+  // busca la regla por matrícula), pero se persiste en el mismo orden en
+  // AsyncStorage: JSON.stringify conserva el orden de inserción de las
+  // claves no numéricas, como las matrículas.
+  const handleMoveRule = (plate: string, direction: -1 | 1) => {
+    const entries = Object.entries(notificationRules);
+    const index = entries.findIndex(([key]) => key === plate);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= entries.length) return;
+    const [moved] = entries.splice(index, 1);
+    entries.splice(target, 0, moved);
+    void saveNotificationSettings(Object.fromEntries(entries), globalNotificationsActive);
+  };
+
   const handleDeleteRule = (plate: string) => {
     showDialog({
       title: 'Eliminar Notificación',
@@ -960,8 +974,28 @@ export default function AjustesScreen() {
           {Object.keys(notificationRules).length > 0 ? (
             <View style={styles.rulesList}>
               <Text style={styles.subSectionTitle}>Matrículas con Alerta Configurada:</Text>
-              {Object.entries(notificationRules).map(([plate, rule]) => (
+              {Object.entries(notificationRules).map(([plate, rule], index, entries) => (
                 <View key={plate} style={styles.ruleItem}>
+                  <View style={styles.reorderButtons}>
+                    <TouchableOpacity
+                      onPress={() => handleMoveRule(plate, -1)}
+                      disabled={index === 0}
+                      style={styles.reorderButton}
+                      accessibilityLabel={`Subir alerta ${plate}`}
+                      accessibilityRole="button"
+                    >
+                      <MaterialIcons name="keyboard-arrow-up" size={22} color={index === 0 ? '#C7C7CC' : '#007AFF'} />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => handleMoveRule(plate, 1)}
+                      disabled={index === entries.length - 1}
+                      style={styles.reorderButton}
+                      accessibilityLabel={`Bajar alerta ${plate}`}
+                      accessibilityRole="button"
+                    >
+                      <MaterialIcons name="keyboard-arrow-down" size={22} color={index === entries.length - 1 ? '#C7C7CC' : '#007AFF'} />
+                    </TouchableOpacity>
+                  </View>
                   <View style={styles.ruleCopy}>
                     <Text style={styles.rulePlate}>{rule.plate}</Text>
                     <Text style={styles.ruleMessage} numberOfLines={1}>{rule.message}</Text>
@@ -1126,6 +1160,8 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   buttonText: { color: 'white', fontSize: 16, fontWeight: '600' },
   rulesList: { marginTop: 16 },
   ruleItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.background, padding: 10, borderRadius: 8, marginBottom: 8, borderWidth: 1, borderColor: colors.border },
+  reorderButtons: { flexDirection: 'column', marginRight: 6 },
+  reorderButton: { padding: 2 },
   ruleCopy: { flex: 1 },
   rulePlate: { fontSize: 15, fontWeight: 'bold', color: colors.foreground },
   ruleMessage: { fontSize: 13, color: colors.muted },
