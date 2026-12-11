@@ -219,6 +219,11 @@ export default function HomeScreen() {
   const evidenceViewRef = useRef<View>(null);
   const evidenceCaptureInProgressRef = useRef(false);
   const evidenceCaptureFrameRef = useRef<number | null>(null);
+  // A6: cola FIFO de evidencias (una detección en vídeo puede llegar
+  // mientras se captura la anterior) y temporizador de la espera de 250 ms.
+  const evidenceQueueRef = useRef<DetectionEvidence[]>([]);
+  const evidenceCurrentRef = useRef(false);
+  const evidenceCaptureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveDetectionImageRef = useRef(false);
   const bypassRegistrationsRef = useRef(false);
   const manualGpsEnabledRef = useRef(false);
@@ -565,6 +570,15 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     return getFreshLocationForRegistration();
   };
 
+  const dequeueDetectionEvidence = () => {
+    if (evidenceCaptureInProgressRef.current || evidenceCurrentRef.current) return;
+    const next = evidenceQueueRef.current.shift();
+    if (!next) return;
+    evidenceCurrentRef.current = true;
+    setEvidenceImageLoaded(false);
+    setDetectionEvidence(next);
+  };
+
   const scheduleDetectionEvidence = async (
     photoUri: string,
     photoWidth: number,
@@ -605,8 +619,9 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
       const timestamp = `${year}${month}${day}${hours}${minutes}${seconds}`;
       const fileName = `OCRMatriculas-${plate}-${timestamp}.jpg`;
 
-      setEvidenceImageLoaded(false);
-      setDetectionEvidence({
+      // A6: encolar la evidencia; si no hay ninguna en curso se muestra
+      // ya, si no espera su turno en la cola FIFO.
+      evidenceQueueRef.current.push({
         photoUri,
         photoWidth,
         photoHeight,
@@ -618,6 +633,7 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
         fileName,
         coordinates,
       });
+      dequeueDetectionEvidence();
     } catch (error) {
       console.error('Error preparando evidencia de detección:', error);
     }
@@ -1003,7 +1019,10 @@ console.error('Error during scan:', error);
 
     firstFrame = requestAnimationFrame(() => {
       secondFrame = requestAnimationFrame(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise<void>((resolve) => {
+          evidenceCaptureTimeoutRef.current = setTimeout(resolve, 250);
+        });
+        evidenceCaptureTimeoutRef.current = null;
 
         // Temporales de la evidencia: se borran en el finally, tanto si
         // el guardado en galería va bien como si falla.
@@ -1040,6 +1059,8 @@ console.error('Error during scan:', error);
           setEvidenceImageLoaded(false);
           evidenceCaptureInProgressRef.current = false;
           evidenceCaptureFrameRef.current = null;
+          evidenceCurrentRef.current = false;
+          dequeueDetectionEvidence();
         }
       });
 
@@ -1051,6 +1072,13 @@ console.error('Error during scan:', error);
     return () => {
       if (firstFrame !== null) cancelAnimationFrame(firstFrame);
       if (secondFrame !== null) cancelAnimationFrame(secondFrame);
+      // A6: limpiar el temporizador de 250 ms y resetear el ref en curso,
+      // para que una captura cancelada no bloquee las siguientes.
+      if (evidenceCaptureTimeoutRef.current) {
+        clearTimeout(evidenceCaptureTimeoutRef.current);
+        evidenceCaptureTimeoutRef.current = null;
+      }
+      evidenceCaptureInProgressRef.current = false;
     };
   }, [detectionEvidence, evidenceImageLoaded]);
 
