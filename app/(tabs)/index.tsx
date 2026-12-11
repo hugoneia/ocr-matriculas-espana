@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus, DeviceEventEmitter, Image, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, AppStateStatus, DeviceEventEmitter, FlatList, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 import { Camera, CameraView } from 'expo-camera';
 import { File, Paths } from 'expo-file-system';
@@ -53,6 +53,9 @@ const LOCATION_MAX_ACCURACY_METERS = 75;
 // el temporizador de revalidación llama cada 10 s).
 const LOCATION_RESTART_MIN_INTERVAL_MS = 15_000;
 const LOCATION_UPDATE_DISTANCE_METERS = 5;
+// B4: la lista visible de Cámara muestra como mucho las 50 detecciones
+// más recientes; el historial completo sigue en AsyncStorage.
+const MAX_VISIBLE_SCANNED_PLATES = 50;
 const APP_VERSION = Constants.expoConfig?.version ?? '1.0.0';
 
 const ZOOM_PRESETS = [0.0, 0.2, 0.33, 0.66];
@@ -96,6 +99,9 @@ interface CustomToast {
 interface ScannedPlateItem {
   plate: string;
   isInRegistry: boolean;
+  // Instante de la detección: clave estable (matrícula+timestamp) de la
+  // FlatList. Las entradas antiguas sin timestamp usan el índice.
+  timestamp?: number;
 }
 
 interface StoredDetection {
@@ -185,6 +191,59 @@ function isFreshAccurateLocation(location: Location.LocationObject | null): loca
   const accuracy = location.coords.accuracy ?? Number.POSITIVE_INFINITY;
   return Date.now() - location.timestamp <= LOCATION_MAX_AGE_MS && accuracy <= LOCATION_MAX_ACCURACY_METERS;
 }
+
+// B4: la píldora "ESCANEANDO" y la lista de matrículas se re-renderizaban
+// enteras con cada flash y con cada tick de GPS porque vivían dentro del
+// render de HomeScreen. Extraídas a componentes memoizados: la píldora
+// solo depende de `flashing` y la lista solo de `items`/`onClear`, así un
+// cambio de GPS o de flash ya no vuelve a renderizar la otra. Sin cambios
+// de aspecto, flash, marco ni lógica: mismos estilos y mismos textos.
+const ScanningPill = memo(function ScanningPill({ flashing }: { flashing: boolean }) {
+  return (
+    <View
+      style={[
+        styles.videoScanningStatus,
+        flashing && { backgroundColor: 'rgba(255, 255, 255, 0.95)' },
+      ]}
+    >
+      <View style={[styles.videoDot, flashing && { backgroundColor: '#FF3B30' }]} />
+      <Text style={[styles.videoScanningText, flashing && { color: '#FF3B30' }]}>ESCANEANDO</Text>
+    </View>
+  );
+});
+
+const ScannedPlateRow = memo(function ScannedPlateRow({ item }: { item: ScannedPlateItem }) {
+  return (
+    <Text style={[styles.plateText, item.isInRegistry && styles.plateTextInRegistry]}>
+      {item.plate}
+    </Text>
+  );
+});
+
+const ScannedPlatesList = memo(function ScannedPlatesList({ items, onClear }: { items: ScannedPlateItem[]; onClear: () => void }) {
+  return (
+    <View style={styles.platesContainer} pointerEvents="box-none">
+      <View style={styles.platesHeader}>
+        <Text style={styles.platesTitle}>Matrículas Detectadas:</Text>
+        {items.length > 0 && (
+          <TouchableOpacity onPress={onClear} style={styles.clearCircleButton}>
+            <MaterialIcons name="close" size={16} color="white" />
+          </TouchableOpacity>
+        )}
+      </View>
+      <FlatList
+        style={styles.platesScrollView}
+        data={items}
+        keyExtractor={(item, index) => `${item.plate}-${item.timestamp ?? index}`}
+        renderItem={({ item }) => <ScannedPlateRow item={item} />}
+        ListEmptyComponent={<Text style={styles.plateText}>Ninguna matrícula detectada aún.</Text>}
+        initialNumToRender={20}
+        maxToRenderPerBatch={20}
+        windowSize={5}
+      />
+    </View>
+  );
+});
 
 export default function HomeScreen() {
   const { showDialog } = useAppDialog();
@@ -708,8 +767,9 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
       const importedStore = parseImportedPlateStore(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
       setScannedPlates(
         allDetections
-          .map(({ plate }) => ({ plate, isInRegistry: plate in importedStore }))
-          .reverse(),
+          .map(({ plate, timestamp }) => ({ plate, isInRegistry: plate in importedStore, timestamp }))
+          .reverse()
+          .slice(0, MAX_VISIBLE_SCANNED_PLATES),
       );
     } catch (error) {
       console.error('Error loading scanned plates:', error);
@@ -728,11 +788,17 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     return () => subscription.remove();
   }, []);
 
-  const clearScannedPlates = async () => {
+  // useCallback: referencia estable para que ScannedPlatesList (memo) no se
+  // re-renderice con cada tick de GPS o flash de HomeScreen.
+  const clearScannedPlates = useCallback(async () => {
     allDetectionsRef.current = [];
     await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify([]));
     setScannedPlates([]);
-  };
+  }, []);
+
+  const handleClearScannedPlates = useCallback(() => {
+    void clearScannedPlates();
+  }, [clearScannedPlates]);
 
 // Fase 2 (B1/B3): persistencia fire-and-forget del historial en memoria.
 // Se llama tras mostrar el toast+sonido; si falla, el historial en
@@ -747,9 +813,9 @@ const persistAllDetections = () => {
 const saveDetectionForMainList = async (plate: string) => {
     if (bypassRegistrationsRef.current) {
       setScannedPlates((current) => [
-        { plate, isInRegistry: plate in importedPlatesRef.current },
+        { plate, isInRegistry: plate in importedPlatesRef.current, timestamp: Date.now() },
         ...current,
-      ]);
+      ].slice(0, MAX_VISIBLE_SCANNED_PLATES));
       return;
     }
 
@@ -763,8 +829,9 @@ const saveDetectionForMainList = async (plate: string) => {
       allDetectionsRef.current = nextEntries;
       setScannedPlates(
         nextEntries
-          .map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current }))
-          .reverse(),
+          .map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current, timestamp: entry.timestamp }))
+          .reverse()
+          .slice(0, MAX_VISIBLE_SCANNED_PLATES),
       );
       persistAllDetections();
     } catch (error) {
@@ -1415,15 +1482,7 @@ console.error('Error during scan:', error);
                 <Text style={styles.scanButtonText}>Escanear</Text>
               </TouchableOpacity>
             ) : (
-              <View
-                style={[
-                  styles.videoScanningStatus,
-                  scanFlash && { backgroundColor: 'rgba(255, 255, 255, 0.95)' },
-                ]}
-              >
-                <View style={[styles.videoDot, scanFlash && { backgroundColor: '#FF3B30' }]} />
-                <Text style={[styles.videoScanningText, scanFlash && { color: '#FF3B30' }]}>ESCANEANDO</Text>
-              </View>
+              <ScanningPill flashing={scanFlash} />
             )}
 
             <TouchableOpacity onPress={handleZoomPreset} style={styles.zoomButtonRight}>
@@ -1431,23 +1490,7 @@ console.error('Error during scan:', error);
             </TouchableOpacity>
           </View>
 
-          <View style={styles.platesContainer} pointerEvents="box-none">
-            <View style={styles.platesHeader}>
-              <Text style={styles.platesTitle}>Matrículas Detectadas:</Text>
-              {scannedPlates.length > 0 && (
-                <TouchableOpacity onPress={() => void clearScannedPlates()} style={styles.clearCircleButton}>
-                  <MaterialIcons name="close" size={16} color="white" />
-                </TouchableOpacity>
-              )}
-            </View>
-            <ScrollView style={styles.platesScrollView}>
-              {scannedPlates.length > 0 ? scannedPlates.map((item, index) => (
-                <Text key={`${item.plate}-${index}`} style={[styles.plateText, item.isInRegistry && styles.plateTextInRegistry]}>
-                  {item.plate}
-                </Text>
-              )) : <Text style={styles.plateText}>Ninguna matrícula detectada aún.</Text>}
-            </ScrollView>
-          </View>
+          <ScannedPlatesList items={scannedPlates} onClear={handleClearScannedPlates} />
         </View>
 
         {/* Marco el último hijo de overlayContainer (por encima del overlay)
