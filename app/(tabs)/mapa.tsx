@@ -19,6 +19,11 @@ import {
 
 import { useFocusEffect } from "expo-router";
 
+import { getDetectionRecordKey } from "@/lib/record-key";
+import {
+  parseDetectionCsvRow,
+  serializeDetectionCsvRow,
+} from "@/utils/detection-csv";
 import { ScreenContainer } from "@/components/screen-container";
 import { useAppDialog } from "@/hooks/use-app-dialog";
 import { useColors } from "@/hooks/use-colors";
@@ -52,14 +57,6 @@ const getCsvFile = () => new File(Paths.document, "matriculas_detectadas.csv");
 const CSV_HEADER = "MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR";
 const NEW_RECORD_KEYS_STORAGE_KEY = "map_new_record_keys";
 
-function getRecordKey(record: Pick<CsvRecord, "plate" | "date" | "time">) {
-  return [
-    record.plate.trim().toUpperCase(),
-    record.date.trim(),
-    record.time.trim(),
-  ].join("|");
-}
-
 function parseCoordinate(value: string): Coordinate | null {
   const match = value.trim().match(
     /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/
@@ -90,24 +87,16 @@ function parseCoordinate(value: string): Coordinate | null {
 }
 
 function parseCsvLine(line: string, rowIndex: number): CsvRecord | null {
-  const match = line.match(
-    /^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?$/
-  );
+  // Parser compartido con Registros y Cámara (C4): antes esta variante
+  // solo aceptaba cinco columnas y rechazaba las filas exportadas con
+  // IS_HOME; ahora las acepta (la sexta columna se ignora aquí).
+  const parsed = parseDetectionCsvRow(line);
 
-  if (!match) {
+  if (!parsed) {
     return null;
   }
 
-  const [
-    ,
-    rawPlate = "",
-    rawDate = "",
-    rawTime = "",
-    rawCoordinates = "",
-    rawPlace = "",
-  ] = match;
-
-  const coordinate = parseCoordinate(rawCoordinates);
+  const coordinate = parseCoordinate(parsed.rawCoordinates);
 
   if (!coordinate) {
     return null;
@@ -116,12 +105,12 @@ function parseCsvLine(line: string, rowIndex: number): CsvRecord | null {
   return {
     rowIndex,
     originalLine: line,
-    plate: rawPlate.trim().toUpperCase(),
-    date: rawDate.trim(),
-    time: rawTime.trim(),
-    coordinatesText: rawCoordinates.trim(),
+    plate: parsed.rawPlate.trim().toUpperCase(),
+    date: parsed.rawDate.trim(),
+    time: parsed.rawTime.trim(),
+    coordinatesText: parsed.rawCoordinates.trim(),
     coordinate,
-    place: rawPlace.trim(),
+    place: parsed.rawPlace.trim(),
   };
 }
 
@@ -158,9 +147,13 @@ function buildUpdatedLine(
   record: CsvRecord,
   coordinate: Coordinate
 ): string {
-  const coordinates = `${coordinate.latitude},${coordinate.longitude}`;
-
-  return `${record.plate},${record.date},${record.time},"${coordinates}",${record.place}`;
+  return serializeDetectionCsvRow({
+    plate: record.plate,
+    date: record.date,
+    time: record.time,
+    coordinates: `${coordinate.latitude},${coordinate.longitude}`,
+    place: record.place,
+  });
 }
 
 export default function MapaScreen() {
@@ -268,7 +261,7 @@ export default function MapaScreen() {
 
           if (Array.isArray(parsedKeys)) {
             const validKeys = new Set(
-              parsed.map((record) => getRecordKey(record)),
+              parsed.map((record) => getDetectionRecordKey(record)),
             );
 
             const cleanedKeys = parsedKeys.filter(
@@ -512,7 +505,7 @@ export default function MapaScreen() {
   const startEditing = (record: CsvRecord) => {
     setSelectionGroup(null);
 
-    const recordKey = getRecordKey(record);
+    const recordKey = getDetectionRecordKey(record);
 
     if (newRecordKeys.has(recordKey)) {
       const nextKeys = new Set(newRecordKeys);
@@ -827,7 +820,7 @@ export default function MapaScreen() {
                     mapLatitudeDelta <= MARKER_CLOSE_ZOOM_LATITUDE_DELTA
                       ? require("../../assets/images/map-marker-pin.png")
                       : group.records.some((record) =>
-                          newRecordKeys.has(getRecordKey(record)),
+                          newRecordKeys.has(getDetectionRecordKey(record)),
                         )
                         ? require("../../assets/images/map-marker-bullet-last.png")
                         : require("../../assets/images/map-marker-bullet.png")

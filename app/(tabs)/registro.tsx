@@ -14,27 +14,29 @@ import { AppDialogOverlay } from '@/components/app-dialog-overlay';
 import { useColors } from '@/hooks/use-colors';
 import type { ThemeColorPalette } from '@/constants/theme';
 import { useAppDialog } from '@/hooks/use-app-dialog';
-import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, normalizeScannerSettings, saveScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
+import { isValidSpanishPlate, normalizeSpanishPlate } from '@/lib/license-plate';
+import {
+  normalizeNotificationRules,
+  type NotificationRule,
+} from '@/lib/notification-rules';
+import { DEFAULT_SCANNER_SETTINGS, normalizeScannerSettings, saveScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
+import {
+  BYPASS_REGISTRATIONS_STORAGE_KEY,
+  DETECTION_SOUND_STORAGE_KEY,
+  GLOBAL_NOTIFICATIONS_KEY,
+  loadAllSettings,
+  MANUAL_GPS_COORDINATES_STORAGE_KEY,
+  MANUAL_GPS_ENABLED_STORAGE_KEY,
+  NOTIFICATION_RULES_STORAGE_KEY,
+  SAVE_DETECTION_IMAGE_STORAGE_KEY,
+} from '@/lib/settings-store';
+import { normalizeDecimalCommas, parseSpanishDecimal } from '@/lib/spanish-format';
 
-const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
-const GLOBAL_NOTIFICATIONS_KEY = 'global_notifications_active';
-const SAVE_DETECTION_IMAGE_STORAGE_KEY = 'save_detection_image';
-const BYPASS_REGISTRATIONS_STORAGE_KEY = 'bypass_registrations';
-const DETECTION_SOUND_STORAGE_KEY = 'detection_sound_enabled';
-const MANUAL_GPS_ENABLED_STORAGE_KEY = 'manual_gps_enabled';
-const MANUAL_GPS_COORDINATES_STORAGE_KEY = 'manual_gps_coordinates';
 const SPECIAL_ALERT_PLACEHOLDER = '¡Matrícula especial detectada!';
 const ALERTS_EXPORT_FILE_NAME = 'alertas_personalizadas.json';
-const SPANISH_PLATE_REGEX = /^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/;
 
 // Azul #007AFF en los interruptores de Ajustes: bola opaca en ON, pista clara.
 const BLUE_SWITCH_TRACK_COLOR = { false: '#E5E7EB', true: 'rgba(0, 122, 255, 0.35)' };
-
-interface NotificationRule {
-  plate: string;
-  message: string;
-  active: boolean;
-}
 
 interface TimeInputs {
   videoIntervalSeconds: string;
@@ -80,82 +82,34 @@ export default function AjustesScreen() {
   const [notificationMessage, setNotificationMessage] = useState('');
   const [isRuleActive, setIsRuleActive] = useState(true);
 
+  // C6: carga única de ajustes (lib/settings-store.ts). Antes cada
+  // loader leía su clave de AsyncStorage por separado; ahora una sola
+  // llamada carga todo. Mismos valores por defecto y mismo
+  // comportamiento: el interruptor de sonido sigue apagado por defecto.
+  const applyAllSettings = async () => {
+    const settings = await loadAllSettings();
+    setNotificationRules(settings.notificationRules);
+    setGlobalNotificationsActive(settings.globalNotificationsActive);
+    setTimeInputs(toTimeInputs(settings.scannerSettings));
+    setSaveDetectionImageEnabled(settings.saveDetectionImageEnabled);
+    setBypassRegistrationsEnabled(settings.bypassRegistrationsEnabled);
+    setDetectionSoundEnabled(settings.detectionSoundEnabled);
+    setManualGpsEnabled(settings.manualGps.enabled);
+    setManualGpsCoordinates(settings.manualGps.rawCoordinates);
+  };
+
   useFocusEffect(
     useCallback(() => {
       if (settingsWriteInProgressRef.current) return;
-      void loadNotificationSettings();
-      void loadTimeSettings();
-      void loadSaveDetectionImageSetting();
-      void loadBypassRegistrationsSetting();
-      void loadDetectionSoundSetting();
-      void loadManualGpsSetting();
+      void applyAllSettings();
     }, []),
   );
-
-  const loadNotificationSettings = async () => {
-    try {
-      const storedRules = await AsyncStorage.getItem(NOTIFICATION_RULES_STORAGE_KEY);
-      setNotificationRules(storedRules ? JSON.parse(storedRules) : {});
-      const storedGlobal = await AsyncStorage.getItem(GLOBAL_NOTIFICATIONS_KEY);
-      setGlobalNotificationsActive(storedGlobal === null ? true : JSON.parse(storedGlobal));
-    } catch (error) {
-      console.error('Error loading notification settings:', error);
-    }
-  };
-
-  const loadTimeSettings = async () => setTimeInputs(toTimeInputs(await loadScannerSettings()));
-
-  const loadSaveDetectionImageSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(SAVE_DETECTION_IMAGE_STORAGE_KEY);
-      setSaveDetectionImageEnabled(stored === 'true');
-    } catch (error) {
-      console.error('Error loading image saving setting:', error);
-    }
-  };
-
-  const loadBypassRegistrationsSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(BYPASS_REGISTRATIONS_STORAGE_KEY);
-      setBypassRegistrationsEnabled(stored === 'true');
-    } catch (error) {
-      console.error('Error loading bypass registrations setting:', error);
-    }
-  };
-
-  const loadDetectionSoundSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(DETECTION_SOUND_STORAGE_KEY);
-      setDetectionSoundEnabled(stored === 'true'); // null → false: apagado por defecto, persistente
-    } catch (error) {
-      console.error('Error loading detection sound setting:', error);
-    }
-  };
-
-  const loadManualGpsSetting = async () => {
-    try {
-      const enabled = (await AsyncStorage.getItem(MANUAL_GPS_ENABLED_STORAGE_KEY)) === 'true';
-      const storedCoordinates = await AsyncStorage.getItem(
-        MANUAL_GPS_COORDINATES_STORAGE_KEY,
-      );
-
-      setManualGpsEnabled(enabled);
-      setManualGpsCoordinates(storedCoordinates ?? '');
-    } catch (error) {
-      console.error('Error loading manual GPS setting:', error);
-    }
-  };
 
   const reloadAllSettings = () => {
     // Sin esperar a cambiar de pestaña: la misma recarga que al enfocar
     // Ajustes, pero ignorada si hay una escritura optimista en curso.
     if (settingsWriteInProgressRef.current) return;
-    void loadNotificationSettings();
-    void loadTimeSettings();
-    void loadSaveDetectionImageSetting();
-    void loadBypassRegistrationsSetting();
-    void loadDetectionSoundSetting();
-    void loadManualGpsSetting();
+    void applyAllSettings();
   };
 
   useEffect(() => {
@@ -189,7 +143,7 @@ export default function AjustesScreen() {
   const normalizeCoordinates = (input: string): string => {
     // Normalizar comas decimales españolas a puntos.
     // Mantiene la coma que separa latitud y longitud.
-    return input.replace(/(\d),(\d)/g, '$1.$2');
+    return normalizeDecimalCommas(input);
   };
 
   const parseCoordinates = (
@@ -564,11 +518,6 @@ export default function AjustesScreen() {
     }
   };
 
-  const normalizePlate = (value: string) => value.trim().toUpperCase();
-
-  const isValidSpanishPlate = (value: string) =>
-    SPANISH_PLATE_REGEX.test(normalizePlate(value));
-
   const handleImportAlerts = async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
@@ -581,50 +530,12 @@ export default function AjustesScreen() {
       const content = await new File(result.assets[0].uri).text();
       const parsed = JSON.parse(content) as unknown;
 
+      // Misma validación que al cargar las reglas (C5): matrícula
+      // española válida y forma correcta. La importación exige además
+      // mensaje no vacío.
       const importedRules: Record<string, NotificationRule> = {};
-
-      if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
-          if (!entry || typeof entry !== 'object') continue;
-
-          const candidate = entry as Partial<NotificationRule>;
-          const plate = typeof candidate.plate === 'string'
-            ? candidate.plate.trim().toUpperCase()
-            : '';
-          const message = typeof candidate.message === 'string'
-            ? candidate.message.trim()
-            : '';
-
-          if (!isValidSpanishPlate(plate) || !message) continue;
-
-          importedRules[plate] = {
-            plate,
-            message,
-            active: candidate.active !== false,
-          };
-        }
-      } else if (parsed && typeof parsed === 'object') {
-        for (const [rawPlate, rawRule] of Object.entries(parsed)) {
-          if (!rawRule || typeof rawRule !== 'object') continue;
-
-          const candidate = rawRule as Partial<NotificationRule>;
-          const plate = (
-            typeof candidate.plate === 'string'
-              ? candidate.plate
-              : rawPlate
-          ).trim().toUpperCase();
-          const message = typeof candidate.message === 'string'
-            ? candidate.message.trim()
-            : '';
-
-          if (!isValidSpanishPlate(plate) || !message) continue;
-
-          importedRules[plate] = {
-            plate,
-            message,
-            active: candidate.active !== false,
-          };
-        }
+      for (const [plate, rule] of Object.entries(normalizeNotificationRules(parsed))) {
+        if (rule.message) importedRules[plate] = rule;
       }
 
       const importedCount = Object.keys(importedRules).length;
@@ -714,7 +625,7 @@ export default function AjustesScreen() {
       ];
       const changedLines = timeLabels
         .filter(({ key }) => {
-          const typed = Number(timeInputs[key].replace(',', '.'));
+          const typed = parseSpanishDecimal(timeInputs[key]);
           return !Number.isFinite(typed) || typed !== saved[key];
         })
         .map(({ key, label }) => `• ${label}: ${saved[key]} s`);
@@ -772,7 +683,7 @@ export default function AjustesScreen() {
   };
 
   const handleOpenExistingAlert = () => {
-    const plate = normalizePlate(editingPlate);
+    const plate = normalizeSpanishPlate(editingPlate);
 
     if (!isValidSpanishPlate(plate) || !notificationRules[plate]) {
       return;
@@ -782,7 +693,7 @@ export default function AjustesScreen() {
   };
 
   const handleSaveRule = () => {
-    const plate = normalizePlate(editingPlate);
+    const plate = normalizeSpanishPlate(editingPlate);
     const existingRule = notificationRules[plate];
 
     if (!isValidSpanishPlate(plate)) {
@@ -1027,7 +938,7 @@ export default function AjustesScreen() {
             <View style={styles.modalContent}>
               <Text style={styles.modalTitleText}>Configurar Alerta de Matrícula</Text>
               {(() => {
-                const normalizedPlate = normalizePlate(editingPlate);
+                const normalizedPlate = normalizeSpanishPlate(editingPlate);
                 const plateIsValid = isValidSpanishPlate(normalizedPlate);
                 const existingRule = plateIsValid
                   ? notificationRules[normalizedPlate]
