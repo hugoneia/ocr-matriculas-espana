@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus, DeviceEventEmitter, FlatList, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { AppState, AppStateStatus, DeviceEventEmitter, FlatList, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 import { Camera, CameraView } from 'expo-camera';
 import { File, Paths } from 'expo-file-system';
@@ -60,6 +60,12 @@ const APP_VERSION = Constants.expoConfig?.version ?? '1.0.0';
 
 const ZOOM_PRESETS = [0.0, 0.2, 0.33, 0.66];
 const ZOOM_LABELS = ['1x', '1.5x', '2x', '4x'];
+
+// D4: altura del marco en vertical (focusFrame.height). En apaisado el
+// marco mide 120 de ancho x 288 de alto, los mismos 120 x 288 de vertical.
+const FOCUS_FRAME_PORTRAIT_HEIGHT = 120;
+// D4: top del marco en apaisado antes de medir los elementos reales.
+const LANDSCAPE_FRAME_TOP_FALLBACK = 126;
 
 const getMatchedPlatesFile = () => new File(Paths.document, MATCHED_PLATES_FILE_NAME);
 
@@ -261,6 +267,9 @@ export default function HomeScreen() {
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('checking');
   const [scanMode, setScanMode] = useState<ScanMode>('manual');
   const [isLandscape, setIsLandscape] = useState(false);
+  // D4: centros Y medidos de la insignia GPS y del selector MANUAL/VÍDEO.
+  const [gpsBadgeCenterY, setGpsBadgeCenterY] = useState<number | null>(null);
+  const [modeSelectorCenterY, setModeSelectorCenterY] = useState<number | null>(null);
   const [scanFlash, setScanFlash] = useState(false);
   const [isScreenFocused, setIsScreenFocused] = useState(false);
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
@@ -1434,16 +1443,37 @@ console.error('Error during scan:', error);
 
   const gpsPresentation = getGpsPresentation();
 
+  // D4: centro vertical de un elemento medido con onLayout. Solo se
+  // escribe estado si el valor cambió > 0,5 px, para no re-renderizar en
+  // bucle con cada medición. El marco es absoluto y no tapa toques, así
+  // que medir estos dos elementos no mueve el resto del layout.
+  const updateMeasuredCenterY =
+    (setCenterY: (update: (current: number | null) => number | null) => void) =>
+    (event: LayoutChangeEvent) => {
+      const { y, height } = event.nativeEvent.layout;
+      const centerY = y + height / 2;
+      setCenterY((current) =>
+        current === null || Math.abs(current - centerY) > 0.5 ? centerY : current,
+      );
+    };
+
   // Marco en apaisado: en coordenadas de pantalla (siempre portrait) el
   // marco pasa a ser alto para verse horizontal al girar el móvil, con el
   // MISMO tamaño que en vertical (288 x 120 en un móvil 360 x 800):
-  // ancho 120 x alto 288 (= 80% del ancho en vertical), left 120 (centrado
-  // en horizontal) y top 126 (Y 126-414, centro Y 270, punto medio entre el
-  // centro del GPS ~28 y el del selector manual/vídeo ~512). Al girar se ve
+  // ancho 120 x alto 288 (= 80% del ancho en vertical) y left centrado.
+  // El top se calcula desde los elementos reales: punto medio entre el
+  // centro de la insignia GPS y el centro del selector manual/vídeo,
+  // menos la mitad de la altura del marco. Mientras no se hayan medido
+  // ambos (primer render), se usa el valor anterior (126). Al girar se ve
   // de 288 x 120, igual que en vertical.
   const landscapeFrameHeight = Math.round(windowWidth * 0.8);
-  const landscapeFrameTop = 126;
-  const landscapeFrameLeft = (windowWidth - 120) / 2;
+  const landscapeFrameTop =
+    gpsBadgeCenterY !== null && modeSelectorCenterY !== null
+      ? Math.round(
+          (gpsBadgeCenterY + modeSelectorCenterY) / 2 - landscapeFrameHeight / 2,
+        )
+      : LANDSCAPE_FRAME_TOP_FALLBACK;
+  const landscapeFrameLeft = (windowWidth - FOCUS_FRAME_PORTRAIT_HEIGHT) / 2;
 
   return (
     <ScreenContainer className="flex-1 p-0">
@@ -1462,7 +1492,7 @@ console.error('Error during scan:', error);
       )}
 
       <View style={styles.overlayContainer} pointerEvents="box-none">
-        <View style={styles.statusBadges} pointerEvents="none">
+        <View style={styles.statusBadges} pointerEvents="none" onLayout={updateMeasuredCenterY(setGpsBadgeCenterY)}>
           <View style={[styles.gpsBadge, { borderColor: gpsPresentation.color }]}>
             <MaterialIcons name={gpsPresentation.icon} size={16} color={gpsPresentation.color} />
             <Text style={[styles.gpsBadgeText, { color: gpsPresentation.color }]}>{gpsPresentation.label}</Text>
@@ -1490,11 +1520,11 @@ console.error('Error during scan:', error);
         )}
 
         <View style={styles.overlay} pointerEvents="box-none">
-          <View style={styles.modeSelector}>
-            <TouchableOpacity onPress={() => handleModeChange('manual')} style={[styles.modeButton, scanMode === 'manual' && styles.modeButtonActive]}>
+          <View style={styles.modeSelector} onLayout={updateMeasuredCenterY(setModeSelectorCenterY)}>
+            <TouchableOpacity onPress={() => handleModeChange('manual')} style={[styles.modeButton, scanMode === 'manual' && styles.modeButtonActive]} accessibilityRole="button" accessibilityLabel="Modo manual" accessibilityState={{ selected: scanMode === 'manual' }}>
               <Text style={[styles.modeButtonText, scanMode === 'manual' && styles.modeButtonTextActive]}>MANUAL</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => handleModeChange('video')} style={[styles.modeButton, scanMode === 'video' && styles.modeButtonActive]}>
+            <TouchableOpacity onPress={() => handleModeChange('video')} style={[styles.modeButton, scanMode === 'video' && styles.modeButtonActive]} accessibilityRole="button" accessibilityLabel="Modo vídeo" accessibilityState={{ selected: scanMode === 'video' }}>
               <Text style={[styles.modeButtonText, scanMode === 'video' && styles.modeButtonTextActive]}>VÍDEO</Text>
             </TouchableOpacity>
           </View>
@@ -1503,19 +1533,21 @@ console.error('Error during scan:', error);
             <TouchableOpacity
               onPress={() => setIsTorchOn((current) => !current)}
               style={[styles.torchButtonLeft, { backgroundColor: isTorchOn ? 'rgba(255, 215, 0, 0.4)' : 'rgba(0, 0, 0, 0.6)' }]}
+              accessibilityRole="button"
+              accessibilityLabel={isTorchOn ? 'Apagar linterna' : 'Encender linterna'}
             >
               <MaterialIcons name={isTorchOn ? 'flash-on' : 'flash-off'} size={24} color={isTorchOn ? '#FFD700' : '#FFFFFF'} />
             </TouchableOpacity>
 
             {scanMode === 'manual' ? (
-              <TouchableOpacity style={styles.scanButton} onPress={() => void processCurrentFrame(false)} disabled={!cameraReady}>
+              <TouchableOpacity style={[styles.scanButton, { opacity: cameraReady ? 1 : 0.5 }]} onPress={() => void processCurrentFrame(false)} disabled={!cameraReady} accessibilityRole="button" accessibilityLabel="Escanear" accessibilityState={{ disabled: !cameraReady }}>
                 <Text style={styles.scanButtonText}>Escanear</Text>
               </TouchableOpacity>
             ) : (
               <ScanningPill flashing={scanFlash} />
             )}
 
-            <TouchableOpacity onPress={handleZoomPreset} style={styles.zoomButtonRight}>
+            <TouchableOpacity onPress={handleZoomPreset} style={styles.zoomButtonRight} accessibilityRole="button" accessibilityLabel={`Zoom ${ZOOM_LABELS[zoomIndex]}`}>
               <Text style={styles.zoomButtonText}>{ZOOM_LABELS[zoomIndex]}</Text>
             </TouchableOpacity>
           </View>
@@ -1704,7 +1736,7 @@ const styles = StyleSheet.create({
   },
   overlayContainer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent' },
   overlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'transparent', flexDirection: 'column', justifyContent: 'flex-end', alignItems: 'center', paddingBottom: 20 },
-  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
+  focusFrame: { position: 'absolute', top: '25%', left: '10%', right: '10%', height: FOCUS_FRAME_PORTRAIT_HEIGHT, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
   focusFrameLandscape: { position: 'absolute', width: 120, borderWidth: 3, borderRadius: 12, backgroundColor: 'transparent', zIndex: 90, elevation: 0, shadowColor: 'transparent', shadowOpacity: 0, shadowRadius: 0, shadowOffset: { width: 0, height: 0 } },
   statusBadges: { position: 'absolute', top: 14, left: 16, flexDirection: 'row', alignItems: 'center', gap: 8, zIndex: 100 },
   gpsBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 6, paddingHorizontal: 9, borderWidth: 1, borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.65)' },
