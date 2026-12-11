@@ -87,11 +87,19 @@ function RootLayoutContent() {
 
                   if (result) {
                     DeviceEventEmitter.emit("imported-plates-updated");
-                    showDialog({
-                      title: "Éxito",
-                      message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
-                      type: "success",
-                    });
+                    showDialog(
+                      result.newCount === 0
+                        ? {
+                            title: "Aviso",
+                            message: "No se han importado matrículas nuevas.",
+                            type: "warning",
+                          }
+                        : {
+                            title: "Éxito",
+                            message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
+                            type: "success",
+                          },
+                    );
                   }
                 } catch (error) {
                   console.error("Error importing CSV:", error);
