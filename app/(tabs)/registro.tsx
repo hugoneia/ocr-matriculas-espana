@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, AppStateStatus, DeviceEventEmitter, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
@@ -11,6 +11,8 @@ import * as Sharing from 'expo-sharing';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { AppDialogOverlay } from '@/components/app-dialog-overlay';
+import { useColors } from '@/hooks/use-colors';
+import type { ThemeColorPalette } from '@/constants/theme';
 import { useAppDialog } from '@/hooks/use-app-dialog';
 import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, normalizeScannerSettings, saveScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
 
@@ -54,6 +56,9 @@ function toTimeInputs(settings: ScannerSettings): TimeInputs {
 
 export default function AjustesScreen() {
   const { dialog, showDialog, closeDialog } = useAppDialog();
+  // D2: colores del tema (claro/oscuro) en vez de blancos fijos.
+  const colors = useColors();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [notificationRules, setNotificationRules] = useState<Record<string, NotificationRule>>({});
   const [globalNotificationsActive, setGlobalNotificationsActive] = useState(true);
   const [saveDetectionImageEnabled, setSaveDetectionImageEnabled] = useState(false);
@@ -1145,18 +1150,18 @@ export default function AjustesScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   content: { paddingBottom: 40 },
-  section: { marginBottom: 24, backgroundColor: '#fff', padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  section: { marginBottom: 24, backgroundColor: colors.surface, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
-  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: '#11181C' },
-  subSectionTitle: { fontSize: 14, fontWeight: '600', color: '#687076', marginBottom: 8 },
-  helpText: { color: '#687076', fontSize: 13, lineHeight: 18, marginBottom: 12 },
-  timeField: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingVertical: 8, borderBottomColor: '#E5E7EB', borderBottomWidth: 1 },
-  timeLabel: { flex: 1, fontSize: 14, color: '#11181C', fontWeight: '600' },
-  timeInput: { width: 74, borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 8, paddingVertical: 7, paddingHorizontal: 9, backgroundColor: '#F9FAFB', textAlign: 'center', fontSize: 15, color: '#007AFF' },
-  globalToggleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, backgroundColor: '#F5F5F5', padding: 12, borderRadius: 8 },
-  globalToggleLabel: { fontSize: 15, fontWeight: '600', color: '#11181C', flex: 1, paddingRight: 12 },
+  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: colors.foreground },
+  subSectionTitle: { fontSize: 14, fontWeight: '600', color: colors.muted, marginBottom: 8 },
+  helpText: { color: colors.muted, fontSize: 13, lineHeight: 18, marginBottom: 12 },
+  timeField: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingVertical: 8, borderBottomColor: colors.border, borderBottomWidth: 1 },
+  timeLabel: { flex: 1, fontSize: 14, color: colors.foreground, fontWeight: '600' },
+  timeInput: { width: 74, borderWidth: 1, borderColor: colors.border, borderRadius: 8, paddingVertical: 7, paddingHorizontal: 9, backgroundColor: colors.background, textAlign: 'center', fontSize: 15, color: '#007AFF' },
+  globalToggleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, backgroundColor: colors.background, padding: 12, borderRadius: 8 },
+  globalToggleLabel: { fontSize: 15, fontWeight: '600', color: colors.foreground, flex: 1, paddingRight: 12 },
   button: { backgroundColor: '#007AFF', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center', marginTop: 12 },
   buttonPurple: { backgroundColor: '#007AFF', marginTop: 0 },
   buttonSecondary: { backgroundColor: '#007AFF', marginTop: 0 },
@@ -1164,35 +1169,35 @@ const styles = StyleSheet.create({
   halfButton: { flex: 1 },
   buttonText: { color: 'white', fontSize: 16, fontWeight: '600' },
   rulesList: { marginTop: 16 },
-  ruleItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#F8F9FA', padding: 10, borderRadius: 8, marginBottom: 8, borderWidth: 1, borderColor: '#E5E7EB' },
+  ruleItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.background, padding: 10, borderRadius: 8, marginBottom: 8, borderWidth: 1, borderColor: colors.border },
   ruleCopy: { flex: 1 },
-  rulePlate: { fontSize: 15, fontWeight: 'bold', color: '#11181C' },
-  ruleMessage: { fontSize: 13, color: '#687076' },
+  rulePlate: { fontSize: 15, fontWeight: 'bold', color: colors.foreground },
+  ruleMessage: { fontSize: 13, color: colors.muted },
   ruleSwitch: { marginRight: 8 },
   iconButton: { padding: 6, marginLeft: 4 },
-  emptyText: { fontSize: 14, color: '#687076', fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
+  emptyText: { fontSize: 14, color: colors.muted, fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', paddingHorizontal: 20 },
   modalScrollContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: 24 },
-  modalContent: { backgroundColor: 'white', borderRadius: 12, padding: 20, width: '100%', maxWidth: 400, alignSelf: 'center' },
-  modalTitleText: { fontSize: 18, fontWeight: 'bold', marginBottom: 16, textAlign: 'center', color: '#11181C' },
-  inputLabel: { fontSize: 14, fontWeight: '600', color: '#374151', marginBottom: 6 },
-  textInput: { borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: '#F9FAFB', color: '#007AFF' },
+  modalContent: { backgroundColor: colors.background, borderRadius: 12, padding: 20, width: '100%', maxWidth: 400, alignSelf: 'center' },
+  modalTitleText: { fontSize: 18, fontWeight: 'bold', marginBottom: 16, textAlign: 'center', color: colors.foreground },
+  inputLabel: { fontSize: 14, fontWeight: '600', color: colors.foreground, marginBottom: 6 },
+  textInput: { borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: colors.background, color: '#007AFF' },
   coordinatesInputRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   coordinatesTextInput: { flex: 1 },
   mapButton: { width: 48, height: 48, borderRadius: 8, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' },
-  textInputValid: { borderColor: '#34C759' },
-  textInputInvalid: { borderColor: '#FF3B30' },
-  textInputExisting: { borderColor: '#FF9500' },
-  disabledTextInput: { backgroundColor: '#E5E7EB', color: '#8E8E93' },
+  textInputValid: { borderColor: colors.success },
+  textInputInvalid: { borderColor: colors.error },
+  textInputExisting: { borderColor: colors.warning },
+  disabledTextInput: { backgroundColor: colors.border, color: colors.muted },
   messageInput: { height: 80, textAlignVertical: 'top' },
-  validationErrorText: { color: '#FF3B30', fontSize: 13, marginTop: -10, marginBottom: 12 },
-  validationWarningText: { color: '#FF9500', fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 8 },
+  validationErrorText: { color: colors.error, fontSize: 13, marginTop: -10, marginBottom: 12 },
+  validationWarningText: { color: colors.warning, fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 8 },
   editExistingButton: { width: '100%', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 8, backgroundColor: '#007AFF', alignItems: 'center', marginBottom: 16 },
   editExistingButtonText: { color: 'white', fontSize: 16, fontWeight: '600' },
   modalButtonsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
   modalButton: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center', marginHorizontal: 6 },
   modalButtonCancel: { backgroundColor: '#007AFF' },
   modalButtonSave: { backgroundColor: '#007AFF' },
-  modalButtonSaveDisabled: { backgroundColor: '#A7A7AC' },
+  modalButtonSaveDisabled: { backgroundColor: colors.muted },
   modalButtonText: { color: 'white', fontSize: 16, fontWeight: '600' },
 });
