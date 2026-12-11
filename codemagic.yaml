@@ -13,88 +13,6 @@ workflows:
         script: |
           npx --yes pnpm@9.12.0 install --frozen-lockfile
 
-      - name: Diagnosticar expo-asset y expo-audio
-        script: |
-          echo "===== npm explain expo-asset ====="
-          npm explain expo-asset || true
-
-          echo
-          echo "===== npm ls relevante ====="
-          npm ls expo-audio expo-asset expo-modules-core --all || true
-
-          echo
-          echo "===== package.json de paquetes relevantes ====="
-          node - <<'NODE'
-          const fs = require("fs");
-
-          const paths = [
-            "node_modules/expo/package.json",
-            "node_modules/expo-audio/package.json",
-            "node_modules/expo-asset/package.json",
-            "node_modules/expo-audio/node_modules/expo-asset/package.json"
-          ];
-
-          for (const path of paths) {
-            console.log("\n### " + path);
-
-            try {
-              const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
-
-              console.log(JSON.stringify({
-                name: pkg.name,
-                version: pkg.version,
-                dependencies: pkg.dependencies,
-                peerDependencies: pkg.peerDependencies,
-                bundledDependencies: pkg.bundledDependencies
-              }, null, 2));
-            } catch (e) {
-              console.log("NO EXISTE");
-            }
-          }
-          NODE
-
-          echo
-          echo "===== TODAS LAS COPIAS DE expo-asset ====="
-          find node_modules -path "*/expo-asset/package.json" -print
-
-          echo
-          echo "===== REFERENCIAS A AnyTypeCache ====="
-          grep -RIl "AnyTypeCache" node_modules/expo-asset node_modules/expo-audio 2>/dev/null || true
-
-          echo
-          echo "===== AssetModule ====="
-          grep -RIl "class AssetModule" node_modules/expo-asset node_modules/expo-audio 2>/dev/null || true
-
-          echo
-          echo "===== CONTENIDO DE expo-asset ====="
-          find node_modules/expo-asset -maxdepth 3 -type f | sort | head -200
-      - name: Diagnostico dependencias Expo
-        script: |
-          echo "===== VERSIONES EXPO ====="
-          npm ls expo expo-modules-core expo-asset expo-router expo-camera expo-location expo-media-library --all || true
-
-          echo
-          echo "===== PACKAGE.JSON INSTALADOS ====="
-          node - <<'NODE'
-          const packages = [
-            "expo",
-            "expo-modules-core",
-            "expo-asset",
-            "expo-router",
-            "expo-camera",
-            "expo-location",
-            "expo-media-library"
-          ];
-
-          for (const name of packages) {
-            try {
-              const pkg = require(`${name}/package.json`);
-              console.log(`${name}: ${pkg.version}`);
-            } catch (e) {
-              console.log(`${name}: NO DISPONIBLE`);
-            }
-          }
-          NODE
       - name: Generar proyecto Android
         script: |
           if [ -n "$GOOGLE_MAPS_API_KEY" ]; then
@@ -159,6 +77,20 @@ workflows:
           if grep -q 'com.google.android.geo.API_KEY' "$MANIFEST"; then
             echo "===== Contexto de la metadata Google Maps ====="
             grep -B 2 -A 2 'com.google.android.geo.API_KEY' "$MANIFEST" | sed -E 's/(android:value=")[^"]*"/\1[OCULTO]"/g'
+          fi
+      - name: Comprobar tipos y tests (no bloqueante)
+        script: |
+          # C21: tsc y tests antes del export. De momento NO bloquea la
+          # build: tsc aún no está verificado en verde en este repo y un
+          # fallo aquí dejaría sin APK. Cuando una build muestre
+          # "check OK, test OK", quitar el aviso y hacer que el paso falle
+          # si check o test fallan (salir con el estado de error).
+          pnpm check; CHECK_STATUS=$?
+          pnpm test; TEST_STATUS=$?
+          if [ "$CHECK_STATUS" -ne 0 ] || [ "$TEST_STATUS" -ne 0 ]; then
+            echo "AVISO: pnpm check (estado $CHECK_STATUS) o pnpm test (estado $TEST_STATUS) falló; la build continúa (paso no bloqueante, ver C21)."
+          else
+            echo "check OK, test OK"
           fi
       - name: Comprobar bundle JavaScript
         script: |
