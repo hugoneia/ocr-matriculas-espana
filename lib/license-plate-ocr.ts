@@ -20,6 +20,23 @@ const OCR_DIGIT_CORRECTIONS: Record<string, string> = {
   Q: "0",
 };
 
+// Prioridad de fuente: los mismos puntos que candidateScore da a cada
+// fuente (línea 30 > elemento 25 > bloque 20 > texto completo 10). Para un
+// mismo texto, solo la ocurrencia de mayor prioridad puede ganar el sort
+// final; las demás son trabajo repetido.
+const SOURCE_PRIORITY: Record<PlateCandidateSource, number> = {
+  line: 30,
+  element: 25,
+  block: 20,
+  "full-text": 10,
+};
+
+// Longitud máxima procesada por texto OCR. Una foto de matrícula genera
+// textos de unos cientos de caracteres; recortar evita recorrer ventanas
+// sobre textos enormes sin perder precisión real (una matrícula son 7
+// caracteres y el texto completo de una foto rara vez pasa de unos miles).
+const MAX_TEXT_LENGTH = 10000;
+
 /**
  * Compacta el texto OCR dejando únicamente letras y números.
  */
@@ -71,7 +88,7 @@ function findCandidatesInText(
   text: string,
   source: PlateCandidateSource
 ): SpanishPlateCandidate[] {
-  const compact = compactAlphaNumeric(text);
+  const compact = compactAlphaNumeric(text.slice(0, MAX_TEXT_LENGTH));
 
   if (compact.length < 7) {
     return [];
@@ -156,6 +173,49 @@ function collectOcrTexts(result: TextRecognitionResult): Array<{
   return texts;
 }
 
+/**
+ * Deduplica textos OCR idénticos antes de buscar: el mismo texto aparece
+ * hasta 4 veces (texto completo, bloque, línea y elemento) y buscar en
+ * cada copia es trabajo repetido. De cada texto idéntico se conserva solo
+ * la ocurrencia de mayor prioridad de fuente, que es la única que puede
+ * ganar el sort final (mismo texto => mismos candidatos salvo la fuente).
+ *
+ * Devuelve los textos ordenados por prioridad de fuente (línea, elemento,
+ * bloque, texto completo), de forma estable: dentro de cada fuente se
+ * mantiene el orden del documento, así el desempate del sort no cambia.
+ */
+function dedupeOcrTexts(
+  texts: Array<{ text: string; source: PlateCandidateSource }>
+): Array<{ text: string; source: PlateCandidateSource }> {
+  // position: índice de la primera ocurrencia con la fuente conservada
+  // (la de mayor prioridad). Ordenar por ella dentro de cada fuente
+  // reproduce el orden del documento original, así el desempate del sort
+  // —y el sourceText del candidato devuelto— no cambia.
+  const byText = new Map<
+    string,
+    { text: string; source: PlateCandidateSource; position: number }
+  >();
+
+  texts.forEach((entry, index) => {
+    const seen = byText.get(entry.text);
+    if (!seen) {
+      byText.set(entry.text, { ...entry, position: index });
+      return;
+    }
+    if (SOURCE_PRIORITY[entry.source] > SOURCE_PRIORITY[seen.source]) {
+      byText.set(entry.text, { ...entry, position: index });
+    }
+  });
+
+  return [...byText.values()]
+    .sort(
+      (a, b) =>
+        SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source] ||
+        a.position - b.position
+    )
+    .map(({ text, source }) => ({ text, source }));
+}
+
 function candidateScore(candidate: SpanishPlateCandidate): number {
   let score = 0;
 
@@ -187,8 +247,29 @@ function candidateScore(candidate: SpanishPlateCandidate): number {
 export function extractSpanishPlateFromOcr(
   result: TextRecognitionResult
 ): SpanishPlateCandidate | null {
-  const candidates = collectOcrTexts(result)
-    .flatMap(({ text, source }) => findCandidatesInText(text, source));
+  const candidates: SpanishPlateCandidate[] = [];
+
+  for (const { text, source } of dedupeOcrTexts(collectOcrTexts(result))) {
+    const found = findCandidatesInText(text, source);
+
+    // Salida anticipada: un candidato exacto de línea (130 puntos, el
+    // máximo posible: 100 exacto + 30 línea) o de elemento (125; las
+    // líneas ya se procesaron antes por el orden de prioridad y ningún
+    // bloque —120— ni texto completo —110— llega a 125) no puede ser
+    // superado por ningún candidato posterior. Se devuelve el primero en
+    // orden de ventana, igual que haría el sort entre empatados.
+    const unbeatable = found.find(
+      (candidate) =>
+        candidate.exact &&
+        candidate.corrections === 0 &&
+        (source === "line" || source === "element")
+    );
+    if (unbeatable) {
+      return unbeatable;
+    }
+
+    candidates.push(...found);
+  }
 
   if (candidates.length === 0) {
     return null;
