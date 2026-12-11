@@ -1120,7 +1120,7 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
     fontSize: 14,
   },
   modalBackdrop: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     backgroundColor: "rgba(0,0,0,0.45)",
     justifyContent: "flex-end",
     zIndex: 20,

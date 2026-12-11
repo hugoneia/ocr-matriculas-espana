@@ -287,7 +287,10 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
           activePlayer = null;
           activeKind = null;
         }
-        releasePlayerOnce(player);
+        // player es let capturado en el cierre: TS 6 ya no lo estrecha a
+        // no-nulo aquí. En la práctica nunca es null (si createAudioPlayer
+        // lanza, el listener no se registra), la guarda es solo de tipos.
+        if (player) releasePlayerOnce(player);
       }
     });
     activeStatusSub = sub;

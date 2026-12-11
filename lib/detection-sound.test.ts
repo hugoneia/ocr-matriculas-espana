@@ -18,7 +18,9 @@ const volumeMocks = vi.hoisted(() => ({
 // son los métodos de AudioPlayer 1.1.x; addListener devuelve una
 // suscripción con remove() (didJustFinish no se emite en estos tests).
 const audioMocks = vi.hoisted(() => {
-  const createAudioPlayer = vi.fn(() => {
+  // TS 6 infiere vi.fn(() => ...) como Mock<() => ...> (calls: []); con
+  // un parámetro tipado, calls[index][0] es la fuente del sonido.
+  const createAudioPlayer = vi.fn((_source: unknown) => {
     const player = {
       play: vi.fn(() => undefined),
       pause: vi.fn(() => undefined),
