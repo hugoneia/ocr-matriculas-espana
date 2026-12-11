@@ -809,6 +809,11 @@ return;
       }
 
       const detectedPlate = candidate.plate;
+      // A4: la persistencia tras una detección válida tiene su propio catch
+      // (abajo): un fallo guardando no es un OCR inválido, así que no
+      // muestra su toast ni consume su deduplicación de 60 s.
+      let detectionToastShown = false;
+      try {
       if (!(await registerNewDetection(detectedPlate))) return;
       if (recentDetectionAtRef.current.delete(INVALID_OCR_DEDUPLICATION_KEY)) {
         await AsyncStorage.setItem(
@@ -826,6 +831,7 @@ return;
 
       if (!(detectedPlate in importedPlatesRef.current)) {
         showStandardToast(`${detectedPlate} sin registro`, 'success');
+        detectionToastShown = true;
         if (hasCustomAlert) {
           showCustomAlert();
           playDetectionSound('alert');
@@ -847,6 +853,7 @@ return;
       const customMessage = hasCustomAlert ? `🔔 ${rule?.message}` : null;
 
       showStandardToast(standardMessage, 'warning');
+      detectionToastShown = true;
       playDetectionSound('alert');
 
       if (hasCustomAlert) {
@@ -868,6 +875,17 @@ return;
         detectedPlate,
         location,
       );
+      } catch (error) {
+        // A4: fallo de persistencia tras detección válida (lista principal,
+        // deduplicación o CSV): la detección es correcta, así que no se
+        // toca el toast de OCR inválido ni su deduplicación. Si el toast
+        // de detección ya se mostró, se deja tal cual; si no, se avisa
+        // con el mensaje de guardado.
+        console.error('Error guardando detección válida:', error);
+        if (!detectionToastShown) {
+          showStandardToast('Detección correcta pero no se pudo guardar', 'error');
+        }
+      }
 } catch (error) {
 console.error('Error during scan:', error);
       if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
