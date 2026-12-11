@@ -1,5 +1,5 @@
-import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus, DeviceEventEmitter, FlatList, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, AppStateStatus, DeviceEventEmitter, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 import { Camera, CameraView } from 'expo-camera';
 import { File, Paths } from 'expo-file-system';
@@ -14,9 +14,22 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 
 import { ScreenContainer } from '@/components/screen-container';
+import { ScanningPill, ScannedPlatesList, type ScannedPlateItem } from '@/components/scanned-plates-list';
 import { useAppDialog } from '@/hooks/use-app-dialog';
-import { DEFAULT_SCANNER_SETTINGS, loadScannerSettings, type ScannerSettings } from '@/lib/scanner-settings';
+import { DEFAULT_SCANNER_SETTINGS, type ScannerSettings } from '@/lib/scanner-settings';
+import { loadAllSettings } from '@/lib/settings-store';
 import { extractSpanishPlateFromOcr } from '@/lib/license-plate-ocr';
+import {
+  parseDetectionCsvRow,
+  serializeDetectionCsvRow,
+} from '@/utils/detection-csv';
+import { type NotificationRule } from '@/lib/notification-rules';
+import { parseStoredDetections, type StoredDetection } from '@/lib/stored-detections';
+import {
+  IMPORTED_PLATES_STORAGE_KEY,
+  normalizeImportedPlates,
+  type ImportedPlateData,
+} from '@/utils/import-plates-csv';
 import {
   beginVideoVolumeSession,
   endVideoVolumeSession,
@@ -29,14 +42,6 @@ import {
   setDetectionSoundEnabled,
 } from '@/lib/detection-sound';
 
-const IMPORTED_PLATES_STORAGE_KEY = 'imported_plates';
-const NOTIFICATION_RULES_STORAGE_KEY = 'notification_rules';
-const GLOBAL_NOTIFICATIONS_KEY = 'global_notifications_active';
-const SAVE_DETECTION_IMAGE_STORAGE_KEY = 'save_detection_image';
-const BYPASS_REGISTRATIONS_STORAGE_KEY = 'bypass_registrations';
-const DETECTION_SOUND_STORAGE_KEY = 'detection_sound_enabled';
-const MANUAL_GPS_ENABLED_STORAGE_KEY = 'manual_gps_enabled';
-const MANUAL_GPS_COORDINATES_STORAGE_KEY = 'manual_gps_coordinates';
 const ALL_DETECTIONS_STORAGE_KEY = 'all_scanned_plate_detections';
 const RECENT_REGISTRATIONS_STORAGE_KEY = 'recent_matched_plate_registrations';
 const INVALID_OCR_DEDUPLICATION_KEY = '__INVALID_OCR_RESULT__';
@@ -102,26 +107,6 @@ interface CustomToast {
   message: string;
 }
 
-interface ScannedPlateItem {
-  plate: string;
-  isInRegistry: boolean;
-  // Instante de la detección: clave estable (matrícula+timestamp) de la
-  // FlatList. Las entradas antiguas sin timestamp usan el índice.
-  timestamp?: number;
-}
-
-interface StoredDetection {
-  plate: string;
-  timestamp?: number;
-  manual?: boolean;
-}
-
-interface NotificationRule {
-  plate: string;
-  message: string;
-  active: boolean;
-}
-
 interface DetectionEvidence {
   photoUri: string;
   photoWidth: number;
@@ -135,121 +120,11 @@ interface DetectionEvidence {
   coordinates: string | null;
 }
 
-type ImportedPlateStore = Record<string, { fecha?: string; hora?: string }>;
-
-function parseImportedPlateStore(rawValue: string | null): ImportedPlateStore {
-  if (!rawValue) return {};
-
-  try {
-    const parsed = JSON.parse(rawValue);
-    if (Array.isArray(parsed)) {
-      return parsed.reduce<ImportedPlateStore>((store, plate) => {
-        if (typeof plate === 'string' && plate.trim()) store[plate.trim().toUpperCase()] = {};
-        return store;
-      }, {});
-    }
-
-    if (parsed && typeof parsed === 'object') {
-      return Object.keys(parsed).reduce<ImportedPlateStore>((store, plate) => {
-        const value = parsed[plate] ?? {};
-        store[plate.toUpperCase()] = {
-          fecha: typeof value.fecha === 'string' ? value.fecha : '',
-          hora: typeof value.hora === 'string' ? value.hora : '',
-        };
-        return store;
-      }, {});
-    }
-  } catch (error) {
-    console.error('Error parsing imported plates:', error);
-  }
-
-  return {};
-}
-
-function parseStoredDetections(rawValue: string | null): StoredDetection[] {
-  if (!rawValue) return [];
-
-  try {
-    const parsed = JSON.parse(rawValue);
-    if (!Array.isArray(parsed)) return [];
-
-    return parsed.reduce<StoredDetection[]>((entries, entry) => {
-      const plate = typeof entry === 'string' ? entry : entry?.plate;
-      const timestamp = typeof entry === 'object' && typeof entry?.timestamp === 'number' ? entry.timestamp : undefined;
-      const manual = typeof entry === 'object' && entry?.manual === true;
-      if (typeof plate === 'string' && plate.trim()) {
-        entries.push({
-          plate: plate.trim().toUpperCase(),
-          timestamp,
-          ...(manual ? { manual: true } : {}),
-        });
-      }
-      return entries;
-    }, []);
-  } catch (error) {
-    console.error('Error parsing stored detections:', error);
-    return [];
-  }
-}
-
 function isFreshAccurateLocation(location: Location.LocationObject | null): location is Location.LocationObject {
   if (!location) return false;
   const accuracy = location.coords.accuracy ?? Number.POSITIVE_INFINITY;
   return Date.now() - location.timestamp <= LOCATION_MAX_AGE_MS && accuracy <= LOCATION_MAX_ACCURACY_METERS;
 }
-
-// B4: la píldora "ESCANEANDO" y la lista de matrículas se re-renderizaban
-// enteras con cada flash y con cada tick de GPS porque vivían dentro del
-// render de HomeScreen. Extraídas a componentes memoizados: la píldora
-// solo depende de `flashing` y la lista solo de `items`/`onClear`, así un
-// cambio de GPS o de flash ya no vuelve a renderizar la otra. Sin cambios
-// de aspecto, flash, marco ni lógica: mismos estilos y mismos textos.
-const ScanningPill = memo(function ScanningPill({ flashing }: { flashing: boolean }) {
-  return (
-    <View
-      style={[
-        styles.videoScanningStatus,
-        flashing && { backgroundColor: 'rgba(255, 255, 255, 0.95)' },
-      ]}
-    >
-      <View style={[styles.videoDot, flashing && { backgroundColor: '#FF3B30' }]} />
-      <Text style={[styles.videoScanningText, flashing && { color: '#FF3B30' }]}>ESCANEANDO</Text>
-    </View>
-  );
-});
-
-const ScannedPlateRow = memo(function ScannedPlateRow({ item }: { item: ScannedPlateItem }) {
-  return (
-    <Text style={[styles.plateText, item.isInRegistry && styles.plateTextInRegistry]}>
-      {item.plate}
-    </Text>
-  );
-});
-
-const ScannedPlatesList = memo(function ScannedPlatesList({ items, onClear }: { items: ScannedPlateItem[]; onClear: () => void }) {
-  return (
-    <View style={styles.platesContainer} pointerEvents="box-none">
-      <View style={styles.platesHeader}>
-        <Text style={styles.platesTitle}>Matrículas Detectadas:</Text>
-        {items.length > 0 && (
-          <TouchableOpacity onPress={onClear} style={styles.clearCircleButton}>
-            <MaterialIcons name="close" size={16} color="white" />
-          </TouchableOpacity>
-        )}
-      </View>
-      <FlatList
-        style={styles.platesScrollView}
-        data={items}
-        keyExtractor={(item, index) => `${item.plate}-${item.timestamp ?? index}`}
-        renderItem={({ item }) => <ScannedPlateRow item={item} />}
-        ListEmptyComponent={<Text style={styles.plateText}>Ninguna matrícula detectada aún.</Text>}
-        initialNumToRender={20}
-        maxToRenderPerBatch={20}
-        windowSize={5}
-      />
-    </View>
-  );
-});
 
 export default function HomeScreen() {
   const { showDialog } = useAppDialog();
@@ -257,7 +132,7 @@ export default function HomeScreen() {
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [frameColor, setFrameColor] = useState<'blue' | 'red'>('blue');
-  const [importedPlates, setImportedPlates] = useState<ImportedPlateStore>({});
+  const [importedPlates, setImportedPlates] = useState<Record<string, ImportedPlateData>>({});
   const [notificationRules, setNotificationRules] = useState<Record<string, NotificationRule>>({});
   const [globalNotificationsActive, setGlobalNotificationsActive] = useState(true);
   const [standardToast, setStandardToast] = useState<StandardToast | null>(null);
@@ -301,7 +176,7 @@ export default function HomeScreen() {
   const scanFlashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const zoomIndexRef = useRef(0);
   const appState = useRef(AppState.currentState);
-  const importedPlatesRef = useRef<ImportedPlateStore>({});
+  const importedPlatesRef = useRef<Record<string, ImportedPlateData>>({});
   const notificationRulesRef = useRef<Record<string, NotificationRule>>({});
   const globalNotificationsRef = useRef(true);
   const scanModeRef = useRef<ScanMode>('manual');
@@ -534,104 +409,34 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     return null;
   };
 
-  const loadNotificationSettings = async () => {
-    try {
-      const storedRules = await AsyncStorage.getItem(NOTIFICATION_RULES_STORAGE_KEY);
-      if (storedRules) {
-        // Fase 2 (B6): no re-escribir el estado si las reglas no cambiaron.
-        const parsedRules = JSON.parse(storedRules);
-        if (JSON.stringify(parsedRules) !== JSON.stringify(notificationRulesRef.current)) setNotificationRules(parsedRules);
-      }
+  // C6: carga única de ajustes (lib/settings-store.ts). Antes cada
+  // loader leía su clave de AsyncStorage por separado, con su propio
+  // try/catch; ahora una sola llamada carga todo y aquí solo se aplica
+  // a estado/refs, con las mismas comparaciones B6 para no re-escribir
+  // estado sin cambios.
+  const applyAllSettings = async () => {
+    const settings = await loadAllSettings();
 
-      const storedGlobal = await AsyncStorage.getItem(GLOBAL_NOTIFICATIONS_KEY);
-      if (storedGlobal !== null) {
-        const parsedGlobal = JSON.parse(storedGlobal);
-        if (parsedGlobal !== globalNotificationsRef.current) setGlobalNotificationsActive(parsedGlobal);
-      }
-    } catch (error) {
-      console.error('Error loading notification settings:', error);
-    }
-  };
+    if (JSON.stringify(settings.notificationRules) !== JSON.stringify(notificationRulesRef.current)) setNotificationRules(settings.notificationRules);
+    if (settings.globalNotificationsActive !== globalNotificationsRef.current) setGlobalNotificationsActive(settings.globalNotificationsActive);
 
-  const loadOperationalSettings = async () => {
-    const settings = await loadScannerSettings();
     // Fase 2 (B6): el ref se actualiza siempre, el estado solo si cambió.
-    const changed = JSON.stringify(settings) !== JSON.stringify(scannerSettingsRef.current);
-    scannerSettingsRef.current = settings;
-    if (changed) setScannerSettings(settings);
+    const scannerChanged = JSON.stringify(settings.scannerSettings) !== JSON.stringify(scannerSettingsRef.current);
+    scannerSettingsRef.current = settings.scannerSettings;
+    if (scannerChanged) setScannerSettings(settings.scannerSettings);
+
+    saveDetectionImageRef.current = settings.saveDetectionImageEnabled;
+
+    // Fase 2 (B6): no re-escribir el estado si el valor no cambió.
+    const bypassChanged = settings.bypassRegistrationsEnabled !== bypassRegistrationsRef.current;
+    bypassRegistrationsRef.current = settings.bypassRegistrationsEnabled;
+    if (bypassChanged) setBypassRegistrationsEnabled(settings.bypassRegistrationsEnabled);
+
+    setDetectionSoundEnabled(settings.detectionSoundEnabled);
+
+    manualGpsCoordinatesRef.current = settings.manualGps.coordinates;
+    manualGpsEnabledRef.current = settings.manualGps.enabled && settings.manualGps.coordinates !== null;
   };
-
-  const loadSaveDetectionImageSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(SAVE_DETECTION_IMAGE_STORAGE_KEY);
-      const enabled = stored === 'true';
-      saveDetectionImageRef.current = enabled;
-    } catch (error) {
-      console.error('Error loading image saving setting:', error);
-    }
-  };
-
-  const loadBypassRegistrationsSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(BYPASS_REGISTRATIONS_STORAGE_KEY);
-      const enabled = stored === 'true';
-      // Fase 2 (B6): no re-escribir el estado si el valor no cambió.
-      const changed = enabled !== bypassRegistrationsRef.current;
-      bypassRegistrationsRef.current = enabled;
-      if (changed) setBypassRegistrationsEnabled(enabled);
-    } catch (error) {
-      console.error('Error loading bypass registrations setting:', error);
-    }
-  };
-
-  const loadDetectionSoundSetting = async () => {
-    try {
-      const stored = await AsyncStorage.getItem(DETECTION_SOUND_STORAGE_KEY);
-      const enabled = stored === 'true';
-      setDetectionSoundEnabled(enabled);
-    } catch (error) {
-      console.error('Error loading detection sound setting:', error);
-    }
-  };
-
-  const loadManualGpsSetting = async () => {
-    try {
-      const enabled = (await AsyncStorage.getItem(MANUAL_GPS_ENABLED_STORAGE_KEY)) === 'true';
-      const storedCoordinates = await AsyncStorage.getItem(
-        MANUAL_GPS_COORDINATES_STORAGE_KEY,
-      );
-
-      let coordinates: ManualGpsCoordinate | null = null;
-
-      if (storedCoordinates) {
-        const parts = storedCoordinates.split(',');
-
-        if (parts.length === 2) {
-          const latitude = Number(parts[0].trim());
-          const longitude = Number(parts[1].trim());
-
-          if (
-            Number.isFinite(latitude) &&
-            Number.isFinite(longitude) &&
-            latitude >= -90 &&
-            latitude <= 90 &&
-            longitude >= -180 &&
-            longitude <= 180
-          ) {
-            coordinates = { latitude, longitude };
-          }
-        }
-      }
-
-      manualGpsCoordinatesRef.current = coordinates;
-      manualGpsEnabledRef.current = enabled && coordinates !== null;
-    } catch (error) {
-      console.error('Error loading manual GPS setting:', error);
-      manualGpsEnabledRef.current = false;
-      manualGpsCoordinatesRef.current = null;
-    }
-  };
-
   const getRegistrationLocation = async (): Promise<Location.LocationObject | null> => {
     if (manualGpsEnabledRef.current && manualGpsCoordinatesRef.current) {
       const { latitude, longitude } = manualGpsCoordinatesRef.current;
@@ -742,13 +547,19 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   };
 
   const loadImportedPlates = async () => {
-    const rawValue = await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY);
-    // Fase 2 (B6): si el contenido crudo no cambió, no re-parsear ni
-    // re-escribir el estado. El evento imported-plates-updated ya
-    // recarga al importar, así que el cambio se detecta igual.
-    if (rawValue === lastImportedPlatesRawRef.current) return;
-    lastImportedPlatesRawRef.current = rawValue;
-    setImportedPlates(parseImportedPlateStore(rawValue));
+    // C9: antes un fallo de AsyncStorage rechazaba la promesa sin
+    // catch en sus dos llamadores (void). Ahora se registra aquí.
+    try {
+      const rawValue = await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY);
+      // Fase 2 (B6): si el contenido crudo no cambió, no re-parsear ni
+      // re-escribir el estado. El evento imported-plates-updated ya
+      // recarga al importar, así que el cambio se detecta igual.
+      if (rawValue === lastImportedPlatesRawRef.current) return;
+      lastImportedPlatesRawRef.current = rawValue;
+      setImportedPlates(normalizeImportedPlates(rawValue));
+    } catch (error) {
+      console.error('Error loading imported plates:', error);
+    }
   };
 
   const readAllDetectedPlates = async (): Promise<StoredDetection[]> => {
@@ -777,7 +588,15 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
         .split('\n')
         .filter(Boolean)
         .slice(1)
-        .map((line) => line.split(',')[0]?.trim().toUpperCase())
+        .map((line) =>
+          (
+            parseDetectionCsvRow(line)?.rawPlate ??
+            line.split(',')[0] ??
+            ''
+          )
+            .trim()
+            .toUpperCase(),
+        )
         .filter((plate): plate is string => Boolean(plate))
         .map((plate) => ({ plate }));
       allDetectionsRef.current = migrated;
@@ -793,7 +612,7 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   const loadScannedPlates = async () => {
     try {
       const allDetections = await readAllDetectedPlates();
-      const importedStore = parseImportedPlateStore(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
+      const importedStore = normalizeImportedPlates(await AsyncStorage.getItem(IMPORTED_PLATES_STORAGE_KEY));
       const nextPlates = allDetections
         .map(({ plate, timestamp }) => ({ plate, isInRegistry: plate in importedStore, timestamp }))
         .reverse()
@@ -888,7 +707,7 @@ const saveDetectionForMainList = async (plate: string) => {
       console.warn('[OCR][GPS] Detección en registro sin GPS válido: se guarda sin coordenadas.', plate);
     }
     const coordinates = location ? `${location.coords.latitude},${location.coords.longitude}` : '';
-    const entry = `${plate},${date},${time},"${coordinates}",OK\n`;
+    const entry = `${serializeDetectionCsvRow({ plate, date, time, coordinates, place: 'OK' })}\n`;
 
     // Fase 2 (B1): append en vez de reescribir el CSV completo. La
     // cabecera solo se escribe si el archivo no existe o está vacío;
@@ -1211,10 +1030,7 @@ console.error('Error during scan:', error);
         void resumeCameraPreview();
         // Volver de un intent (p. ej. importar CSV) pierde los ajustes en
         // memoria: recargarlos como al enfocar Cámara.
-        void loadDetectionSoundSetting();
-        void loadBypassRegistrationsSetting();
-        void loadOperationalSettings();
-        void loadNotificationSettings();
+        void applyAllSettings();
         preloadScanSound();
         if (isScreenFocusedRef.current) void ensureLocationTracking();
       }
@@ -1266,12 +1082,7 @@ console.error('Error during scan:', error);
       setCameraReady(false);
       setIsTorchOn(false);
 
-      void loadNotificationSettings();
-      void loadOperationalSettings();
-      void loadSaveDetectionImageSetting();
-      void loadBypassRegistrationsSetting();
-      void loadDetectionSoundSetting().then(() => preloadScanSound());
-      void loadManualGpsSetting();
+      void applyAllSettings().then(() => preloadScanSound());
       void loadRecentDetections();
       void loadImportedPlates();
       void loadScannedPlates();
@@ -1758,14 +1569,4 @@ const styles = StyleSheet.create({
   zoomButtonText: { color: 'white', fontSize: 14, fontWeight: 'bold' },
   scanButton: { backgroundColor: '#007AFF', paddingVertical: 15, paddingHorizontal: 30, borderRadius: 30 },
   scanButtonText: { color: 'white', fontSize: 18, fontWeight: 'bold' },
-  videoScanningStatus: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingVertical: 15, paddingHorizontal: 23, borderRadius: 30, backgroundColor: 'rgba(255, 59, 48, 0.9)' },
-  videoDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: 'white' },
-  videoScanningText: { color: 'white', fontSize: 15, fontWeight: '800', letterSpacing: 0.5 },
-  platesContainer: { backgroundColor: 'rgba(0,0,0,0.7)', width: '90%', maxHeight: 120, borderRadius: 10, padding: 10 },
-  platesHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 },
-  platesTitle: { color: 'white', fontSize: 16, fontWeight: 'bold' },
-  clearCircleButton: { width: 26, height: 26, borderRadius: 13, backgroundColor: 'rgba(255,255,255,0.3)', justifyContent: 'center', alignItems: 'center' },
-  platesScrollView: { maxHeight: 80 },
-  plateText: { color: 'white', fontSize: 16, marginVertical: 2 },
-  plateTextInRegistry: { color: '#FF3B30', fontWeight: 'bold' },
 });
