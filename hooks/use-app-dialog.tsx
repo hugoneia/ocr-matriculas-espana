@@ -2,6 +2,7 @@ import React, {
   createContext,
   useCallback,
   useContext,
+  useRef,
   useState,
 } from "react";
 
@@ -53,21 +54,38 @@ export function AppDialogProvider({
 }) {
   const [dialog, setDialog] =
     useState<AppDialogConfig | null>(null);
+  // A16: cola FIFO de diálogos. Solo hay un diálogo visible a la vez:
+  // si ya hay uno abierto, el nuevo espera en cola y se muestra al
+  // cerrarse el anterior. Antes el segundo showDialog sustituía al
+  // primero (p. ej. el diálogo de resultado de importar CSV pisaba el
+  // de confirmación, o un error de intent se perdía). Los refs espejan
+  // el estado para que showDialog/closeDialog no dependan de cierres
+  // obsoletos.
+  const dialogRef = useRef<AppDialogConfig | null>(null);
+  const queueRef = useRef<AppDialogConfig[]>([]);
 
   const showDialog = useCallback(
     (config: AppDialogConfig) => {
-      setDialog({
+      const normalized: AppDialogConfig = {
         ...config,
         buttons: config.buttons?.length
           ? config.buttons
           : [{ text: "Aceptar" }],
-      });
+      };
+      if (dialogRef.current) {
+        queueRef.current.push(normalized);
+        return;
+      }
+      dialogRef.current = normalized;
+      setDialog(normalized);
     },
     []
   );
 
   const closeDialog = useCallback(() => {
-    setDialog(null);
+    const next = queueRef.current.shift() ?? null;
+    dialogRef.current = next;
+    setDialog(next);
   }, []);
 
   return (
