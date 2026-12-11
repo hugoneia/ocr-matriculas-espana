@@ -1,5 +1,5 @@
-import React, { useCallback, useRef, useState } from 'react';
-import { KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, AppStateStatus, DeviceEventEmitter, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from 'expo-router';
@@ -24,6 +24,9 @@ const MANUAL_GPS_COORDINATES_STORAGE_KEY = 'manual_gps_coordinates';
 const SPECIAL_ALERT_PLACEHOLDER = '¡Matrícula especial detectada!';
 const ALERTS_EXPORT_FILE_NAME = 'alertas_personalizadas.json';
 const SPANISH_PLATE_REGEX = /^\d{4}[BCDFGHJKLMNPRSTVWXYZ]{3}$/;
+
+// Azul #007AFF en los interruptores de Ajustes: bola opaca en ON, pista clara.
+const BLUE_SWITCH_TRACK_COLOR = { false: '#E5E7EB', true: 'rgba(0, 122, 255, 0.35)' };
 
 interface NotificationRule {
   plate: string;
@@ -59,6 +62,11 @@ export default function AjustesScreen() {
   const [manualGpsEnabled, setManualGpsEnabled] = useState(false);
   const [manualGpsCoordinates, setManualGpsCoordinates] = useState('');
   const settingsScrollViewRef = useRef<ScrollView | null>(null);
+  // Escritura optimista en curso: mientras esté activa, la recarga de
+  // useFocusEffect / eventos no debe pisar el valor que el usuario acaba
+  // de cambiar con lo que aún hay en AsyncStorage.
+  const settingsWriteInProgressRef = useRef(false);
+  const appStateRef = useRef(AppState.currentState);
   const manualGpsSectionYRef = useRef(0);
   const [timeInputs, setTimeInputs] = useState<TimeInputs>(toTimeInputs(DEFAULT_SCANNER_SETTINGS));
   const [showNotificationModal, setShowNotificationModal] = useState(false);
@@ -69,6 +77,7 @@ export default function AjustesScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      if (settingsWriteInProgressRef.current) return;
       void loadNotificationSettings();
       void loadTimeSettings();
       void loadSaveDetectionImageSetting();
@@ -131,6 +140,46 @@ export default function AjustesScreen() {
       console.error('Error loading manual GPS setting:', error);
     }
   };
+
+  const reloadAllSettings = () => {
+    // Sin esperar a cambiar de pestaña: la misma recarga que al enfocar
+    // Ajustes, pero ignorada si hay una escritura optimista en curso.
+    if (settingsWriteInProgressRef.current) return;
+    void loadNotificationSettings();
+    void loadTimeSettings();
+    void loadSaveDetectionImageSetting();
+    void loadBypassRegistrationsSetting();
+    void loadDetectionSoundSetting();
+    void loadManualGpsSetting();
+  };
+
+  useEffect(() => {
+    // Volver de un intent (p. ej. importar CSV) pierde los ajustes en
+    // memoria: recargarlos al emitirse el evento y al volver a activo,
+    // sin esperar a cambiar de pestaña. Sin cambios en el flujo de
+    // importación en sí.
+    const importedPlatesSubscription = DeviceEventEmitter.addListener(
+      'imported-plates-updated',
+      () => {
+        reloadAllSettings();
+      },
+    );
+
+    const appStateSubscription = AppState.addEventListener('change', (nextAppState: AppStateStatus) => {
+      const isReturningToActive = nextAppState === 'active' && appStateRef.current !== 'active';
+
+      if (isReturningToActive) {
+        reloadAllSettings();
+      }
+
+      appStateRef.current = nextAppState;
+    });
+
+    return () => {
+      importedPlatesSubscription.remove();
+      appStateSubscription.remove();
+    };
+  }, []);
 
   const normalizeCoordinates = (input: string): string => {
     // Normalizar comas decimales españolas a puntos.
@@ -207,21 +256,28 @@ export default function AjustesScreen() {
 
   const handleToggleManualGps = async (value: boolean) => {
     if (!value) {
+      // Optimista: el Switch se mueve ya; si no se persiste, se revierte.
+      setManualGpsEnabled(false);
+      settingsWriteInProgressRef.current = true;
       try {
         await AsyncStorage.setItem(MANUAL_GPS_ENABLED_STORAGE_KEY, 'false');
-        setManualGpsEnabled(false);
       } catch (error) {
         console.error('Error disabling manual GPS:', error);
+        setManualGpsEnabled(true);
         showDialog({
           title: 'Error',
           message: 'No se pudo guardar el ajuste.',
           type: "error",
         });
+      } finally {
+        settingsWriteInProgressRef.current = false;
       }
 
       return;
     }
 
+    // Al activar, primero validar las coordenadas (sin tocar el Switch);
+    // solo con coordenadas válidas se mueve en optimista y se persiste.
     try {
       const parsed = await saveManualGpsCoordinates(manualGpsCoordinates, true);
 
@@ -230,8 +286,21 @@ export default function AjustesScreen() {
         return;
       }
 
-      await AsyncStorage.setItem(MANUAL_GPS_ENABLED_STORAGE_KEY, 'true');
       setManualGpsEnabled(true);
+      settingsWriteInProgressRef.current = true;
+      try {
+        await AsyncStorage.setItem(MANUAL_GPS_ENABLED_STORAGE_KEY, 'true');
+      } catch (error) {
+        console.error('Error enabling manual GPS:', error);
+        setManualGpsEnabled(false);
+        showDialog({
+          title: 'Error',
+          message: 'No se pudo guardar el ajuste.',
+          type: "error",
+        });
+      } finally {
+        settingsWriteInProgressRef.current = false;
+      }
     } catch (error) {
       console.error('Error enabling manual GPS:', error);
       setManualGpsEnabled(false);
@@ -362,49 +431,72 @@ export default function AjustesScreen() {
   };
 
   const handleToggleBypassRegistrations = async (value: boolean) => {
+    // Optimista: primero se mueve el Switch y después se persiste; si el
+    // setItem falla, se revierte. Antes se esperaba a AsyncStorage y, como
+    // el Switch es controlado, animaba, volvía y volvía a animar.
+    setBypassRegistrationsEnabled(value);
+    settingsWriteInProgressRef.current = true;
     try {
       await AsyncStorage.setItem(BYPASS_REGISTRATIONS_STORAGE_KEY, String(value));
-      setBypassRegistrationsEnabled(value);
     } catch (error) {
       console.error('Error saving bypass registrations setting:', error);
+      setBypassRegistrationsEnabled(!value);
       showDialog({
         title: 'Error',
         message: 'No se pudo guardar el ajuste.',
         type: "error",
       });
+    } finally {
+      settingsWriteInProgressRef.current = false;
     }
   };
 
   const handleToggleDetectionSound = async (value: boolean) => {
+    // Optimista: primero se mueve el Switch y después se persiste; si el
+    // setItem falla, se revierte.
+    setDetectionSoundEnabled(value);
+    settingsWriteInProgressRef.current = true;
     try {
       await AsyncStorage.setItem(DETECTION_SOUND_STORAGE_KEY, String(value));
-      setDetectionSoundEnabled(value);
     } catch (error) {
       console.error('Error saving detection sound setting:', error);
+      setDetectionSoundEnabled(!value);
       showDialog({
         title: 'Error',
         message: 'No se pudo guardar el ajuste.',
         type: "error",
       });
+    } finally {
+      settingsWriteInProgressRef.current = false;
     }
   };
 
   const handleToggleSaveDetectionImage = async (value: boolean) => {
     if (!value) {
+      // Optimista: el Switch se mueve ya; si no se persiste, se revierte.
+      setSaveDetectionImageEnabled(false);
+      settingsWriteInProgressRef.current = true;
       try {
         await AsyncStorage.setItem(SAVE_DETECTION_IMAGE_STORAGE_KEY, 'false');
-        setSaveDetectionImageEnabled(false);
       } catch (error) {
         console.error('Error disabling detection image saving:', error);
+        setSaveDetectionImageEnabled(true);
         showDialog({
           title: 'Error',
           message: 'No se pudo guardar el ajuste.',
           type: "error",
         });
+      } finally {
+        settingsWriteInProgressRef.current = false;
       }
       return;
     }
 
+    // Optimista: el Switch se mueve ya y después se pide el permiso; si
+    // se deniega, se revierte (solo en ese caso) y se avisa. Si se
+    // concede, se persiste; si la persistencia falla, también se revierte.
+    setSaveDetectionImageEnabled(true);
+    settingsWriteInProgressRef.current = true;
     try {
       const permission = await MediaLibrary.getPermissionsAsync(true, ['photo']);
       let permissionGranted = permission.status === 'granted';
@@ -425,7 +517,6 @@ export default function AjustesScreen() {
       }
 
       await AsyncStorage.setItem(SAVE_DETECTION_IMAGE_STORAGE_KEY, 'true');
-      setSaveDetectionImageEnabled(true);
     } catch (error) {
       console.error('Error enabling detection image saving:', error);
       setSaveDetectionImageEnabled(false);
@@ -434,6 +525,8 @@ export default function AjustesScreen() {
         message: 'No se pudo activar el guardado de capturas.',
         type: "error",
       });
+    } finally {
+      settingsWriteInProgressRef.current = false;
     }
   };
 
@@ -566,18 +659,28 @@ export default function AjustesScreen() {
   };
 
   const saveNotificationSettings = async (newRules: Record<string, NotificationRule>, globalActive: boolean) => {
+    // Optimista: primero se actualiza el estado (el Switch global y los
+    // de cada regla se mueven ya) y después se persiste; si el setItem
+    // falla, se revierten ambos valores y se muestra el error.
+    const previousRules = notificationRules;
+    const previousGlobalActive = globalNotificationsActive;
+    setNotificationRules(newRules);
+    setGlobalNotificationsActive(globalActive);
+    settingsWriteInProgressRef.current = true;
     try {
       await AsyncStorage.setItem(NOTIFICATION_RULES_STORAGE_KEY, JSON.stringify(newRules));
       await AsyncStorage.setItem(GLOBAL_NOTIFICATIONS_KEY, JSON.stringify(globalActive));
-      setNotificationRules(newRules);
-      setGlobalNotificationsActive(globalActive);
     } catch (error) {
       console.error('Error saving notification settings:', error);
+      setNotificationRules(previousRules);
+      setGlobalNotificationsActive(previousGlobalActive);
       showDialog({
         title: 'Error',
         message: 'No se pudo guardar la configuración de notificaciones.',
         type: "error",
       });
+    } finally {
+      settingsWriteInProgressRef.current = false;
     }
   };
 
@@ -755,6 +858,9 @@ export default function AjustesScreen() {
             <Switch
               value={saveDetectionImageEnabled}
               onValueChange={(value) => void handleToggleSaveDetectionImage(value)}
+              trackColor={BLUE_SWITCH_TRACK_COLOR}
+              thumbColor={saveDetectionImageEnabled ? '#007AFF' : '#FFFFFF'}
+              ios_backgroundColor="#E5E7EB"
             />
           </View>
 
@@ -763,6 +869,9 @@ export default function AjustesScreen() {
             <Switch
               value={bypassRegistrationsEnabled}
               onValueChange={(value) => void handleToggleBypassRegistrations(value)}
+              trackColor={BLUE_SWITCH_TRACK_COLOR}
+              thumbColor={bypassRegistrationsEnabled ? '#007AFF' : '#FFFFFF'}
+              ios_backgroundColor="#E5E7EB"
             />
           </View>
 
@@ -771,6 +880,9 @@ export default function AjustesScreen() {
             <Switch
               value={detectionSoundEnabled}
               onValueChange={(value) => void handleToggleDetectionSound(value)}
+              trackColor={BLUE_SWITCH_TRACK_COLOR}
+              thumbColor={detectionSoundEnabled ? '#007AFF' : '#FFFFFF'}
+              ios_backgroundColor="#E5E7EB"
             />
           </View>
         </View>
@@ -791,6 +903,9 @@ export default function AjustesScreen() {
             <Switch
               value={manualGpsEnabled}
               onValueChange={(value) => void handleToggleManualGps(value)}
+              trackColor={BLUE_SWITCH_TRACK_COLOR}
+              thumbColor={manualGpsEnabled ? '#007AFF' : '#FFFFFF'}
+              ios_backgroundColor="#E5E7EB"
             />
           </View>
 
@@ -829,7 +944,7 @@ export default function AjustesScreen() {
           </View>
           <View style={styles.globalToggleRow}>
             <Text style={styles.globalToggleLabel}>Activar alertas personalizadas</Text>
-            <Switch value={globalNotificationsActive} onValueChange={(value) => void saveNotificationSettings(notificationRules, value)} />
+            <Switch value={globalNotificationsActive} onValueChange={(value) => void saveNotificationSettings(notificationRules, value)} trackColor={BLUE_SWITCH_TRACK_COLOR} thumbColor={globalNotificationsActive ? '#007AFF' : '#FFFFFF'} ios_backgroundColor="#E5E7EB" />
           </View>
 
           <View style={styles.alertManagementButtons}>
@@ -870,7 +985,7 @@ export default function AjustesScreen() {
                     <Text style={styles.rulePlate}>{rule.plate}</Text>
                     <Text style={styles.ruleMessage} numberOfLines={1}>{rule.message}</Text>
                   </View>
-                  <Switch value={rule.active} onValueChange={() => handleToggleRuleActive(rule.plate)} style={styles.ruleSwitch} />
+                  <Switch value={rule.active} onValueChange={() => handleToggleRuleActive(rule.plate)} style={styles.ruleSwitch} trackColor={BLUE_SWITCH_TRACK_COLOR} thumbColor={rule.active ? '#007AFF' : '#FFFFFF'} ios_backgroundColor="#E5E7EB" />
                   <TouchableOpacity onPress={() => handleOpenEditRule(rule.plate)} style={styles.iconButton}><MaterialIcons name="edit" size={20} color="#007AFF" /></TouchableOpacity>
                   <TouchableOpacity onPress={() => handleDeleteRule(rule.plate)} style={styles.iconButton}><MaterialIcons name="delete" size={20} color="#FF3B30" /></TouchableOpacity>
                 </View>
@@ -965,6 +1080,9 @@ export default function AjustesScreen() {
                         value={isRuleActive}
                         onValueChange={setIsRuleActive}
                         disabled={plateAlreadyConfigured}
+                        trackColor={BLUE_SWITCH_TRACK_COLOR}
+                        thumbColor={isRuleActive ? '#007AFF' : '#FFFFFF'}
+                        ios_backgroundColor="#E5E7EB"
                       />
                     </View>
 
