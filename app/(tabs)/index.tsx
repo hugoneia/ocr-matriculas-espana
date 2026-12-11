@@ -42,6 +42,10 @@ const RECENT_REGISTRATIONS_STORAGE_KEY = 'recent_matched_plate_registrations';
 const INVALID_OCR_DEDUPLICATION_KEY = '__INVALID_OCR_RESULT__';
 const ZOOM_STORAGE_KEY = 'camera_zoom_index';
 const MATCHED_PLATES_FILE_NAME = 'matriculas_detectadas.csv';
+const MATCHED_PLATES_CSV_HEADER = 'MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR';
+// Fase 2 (B1/B3): tope del historial de detecciones en memoria y en
+// AsyncStorage; las detecciones más antiguas se descartan al añadir.
+const ALL_DETECTIONS_MAX_ENTRIES = 500;
 
 const LOCATION_MAX_AGE_MS = 30_000;
 const LOCATION_MAX_ACCURACY_METERS = 75;
@@ -55,6 +59,19 @@ const ZOOM_PRESETS = [0.0, 0.2, 0.33, 0.66];
 const ZOOM_LABELS = ['1x', '1.5x', '2x', '4x'];
 
 const getMatchedPlatesFile = () => new File(Paths.document, MATCHED_PLATES_FILE_NAME);
+
+// Fase 2 (A8/B2): borrado best-effort de archivos temporales (foto de la
+// cámara, captura de view-shot, copia de evidencia en caché). Nunca debe
+// romper el flujo si el archivo ya no existe: se ignora el error.
+const deleteTempFile = async (uri: string | null | undefined) => {
+  if (!uri) return;
+  try {
+    const file = new File(uri);
+    if ((await file.info()).exists) await file.delete();
+  } catch (error) {
+    console.warn('No se pudo borrar el archivo temporal:', error);
+  }
+};
 
 type ScanMode = 'manual' | 'video';
 type ManualGpsCoordinate = {
@@ -225,6 +242,11 @@ const isStartingLocationRef = useRef(false);
 const locationRestartAtRef = useRef(0);
 const videoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recentDetectionAtRef = useRef<Map<string, number>>(new Map());
+  // Fase 2 (B1/B3): espejo en memoria de all_scanned_plate_detections.
+  // Es la fuente para añadir detecciones sin re-leer ni re-serializar
+  // todo el historial en cada detección; se invalida al salir de la
+  // pestaña (otras pestañas pueden modificarlo mientras tanto).
+  const allDetectionsRef = useRef<StoredDetection[] | null>(null);
 const scannerSettingsRef = useRef<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
 
 // Flash local "ESCANEANDO" en vídeo (estado de React, sin Reanimated):
@@ -626,16 +648,27 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   };
 
   const readAllDetectedPlates = async (): Promise<StoredDetection[]> => {
+    // Fase 2 (B1/B3): si el espejo en memoria está cargado, usarlo sin
+    // tocar AsyncStorage; si no, leer una vez y poblarlo.
+    if (allDetectionsRef.current !== null) return [...allDetectionsRef.current];
+
     const rawStored = await AsyncStorage.getItem(ALL_DETECTIONS_STORAGE_KEY);
 
     // Si la clave existe, incluso aunque contenga [], respetamos ese estado.
     // Esto permite que la X de la pantalla principal vacíe la lista sin
     // que el CSV vuelva a rellenarla al recuperar el foco.
-    if (rawStored !== null) return parseStoredDetections(rawStored);
+    if (rawStored !== null) {
+      const parsed = parseStoredDetections(rawStored);
+      allDetectionsRef.current = parsed;
+      return [...parsed];
+    }
 
     try {
       const legacyFile = getMatchedPlatesFile();
-      if (!(await legacyFile.info()).exists) return [];
+      if (!(await legacyFile.info()).exists) {
+        allDetectionsRef.current = [];
+        return [];
+      }
       const migrated = (await legacyFile.text())
         .split('\n')
         .filter(Boolean)
@@ -643,10 +676,12 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
         .map((line) => line.split(',')[0]?.trim().toUpperCase())
         .filter((plate): plate is string => Boolean(plate))
         .map((plate) => ({ plate }));
+      allDetectionsRef.current = migrated;
       if (migrated.length > 0) await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(migrated));
-      return migrated;
+      return [...migrated];
     } catch (error) {
       console.error('Error migrating detection history:', error);
+      allDetectionsRef.current = [];
       return [];
     }
   };
@@ -678,9 +713,20 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
   }, []);
 
   const clearScannedPlates = async () => {
+    allDetectionsRef.current = [];
     await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify([]));
     setScannedPlates([]);
   };
+
+// Fase 2 (B1/B3): persistencia fire-and-forget del historial en memoria.
+// Se llama tras mostrar el toast+sonido; si falla, el historial en
+// memoria sigue intacto y se reintentará en la siguiente detección.
+const persistAllDetections = () => {
+  const entries = allDetectionsRef.current ?? [];
+  void AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(entries)).catch((error) => {
+    console.error('Error guardando historial de detecciones:', error);
+  });
+};
 
 const saveDetectionForMainList = async (plate: string) => {
     if (bypassRegistrationsRef.current) {
@@ -691,15 +737,26 @@ const saveDetectionForMainList = async (plate: string) => {
       return;
     }
 
-const entries = await readAllDetectedPlates();
-const now = Date.now();
-const nextEntries = [...entries, { plate, timestamp: now }];
-await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntries));
-    setScannedPlates(
-      nextEntries
-.map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current }))
-.reverse(),
-);
+    try {
+      // El espejo en memoria evita re-leer AsyncStorage por detección; en
+      // el primer uso se puebla desde el almacenamiento (o la migración
+      // del CSV). Solo se añade la línea y se capan las 500 últimas.
+      const entries = await readAllDetectedPlates();
+      const now = Date.now();
+      const nextEntries = [...entries, { plate, timestamp: now }].slice(-ALL_DETECTIONS_MAX_ENTRIES);
+      allDetectionsRef.current = nextEntries;
+      setScannedPlates(
+        nextEntries
+          .map((entry) => ({ plate: entry.plate, isInRegistry: entry.plate in importedPlatesRef.current }))
+          .reverse(),
+      );
+      persistAllDetections();
+    } catch (error) {
+      // Fire-and-forget: un fallo guardando el historial no cambia el
+      // toast de detección ya mostrado (A4); se reintentará en la
+      // siguiente detección con el espejo en memoria intacto.
+      console.error('Error guardando detección en la lista principal:', error);
+    }
 };
 
   const saveMatchedPlateWithLocation = async (plate: string, location: Location.LocationObject | null) => {
@@ -715,36 +772,36 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
     const coordinates = location ? `${location.coords.latitude},${location.coords.longitude}` : '';
     const entry = `${plate},${date},${time},"${coordinates}",OK\n`;
 
-    let currentContent = '';
-    if ((await matchedFile.info()).exists) {
-      currentContent = await matchedFile.text();
-
-      const lines = currentContent
-        .split('\n')
-        .filter((line) => line.trim() !== '');
-
-      if (lines.length > 0) {
-        const normalizedRows = lines.slice(1).map((line) => {
-          const match = line.match(/^([^,]*),([^,]*),([^,]*),"([^"]*)"(?:,([^,]*))?$/);
-          if (!match) return line;
-
-          const [, rawPlate = '', rawDate = '', rawTime = '', rawCoordinates = '', rawPlace = 'OK'] = match;
-          const place = rawPlace.trim().replace(/"/g, '') || 'OK';
-
-          return `${rawPlate},${rawDate},${rawTime},"${rawCoordinates}",${place}`;
-        });
-
-        currentContent = [
-          'MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR',
-          ...normalizedRows,
-        ].join('\n') + '\n';
-      }
-    } else {
+    // Fase 2 (B1): append en vez de reescribir el CSV completo. La
+    // cabecera solo se escribe si el archivo no existe o está vacío;
+    // las filas existentes ya no se leen ni se renormalizan en cada
+    // detección. El formato de cada línea no cambia.
+    const info = await matchedFile.info();
+    if (!info.exists) {
       await matchedFile.create();
-      currentContent = 'MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR\n';
+      await matchedFile.write(`${MATCHED_PLATES_CSV_HEADER}\n${entry}`);
+    } else if (typeof info.size === 'number' && info.size === 0) {
+      await matchedFile.write(`${MATCHED_PLATES_CSV_HEADER}\n${entry}`);
+    } else {
+      await matchedFile.write(entry, { append: true });
     }
+  };
 
-    await matchedFile.write(currentContent + entry);
+  // Fase 2 (B3): la persistencia del dedup es fire-and-forget y purga
+  // las entradas más antiguas que la ventana de duplicados, para que
+  // el JSON de recent_matched_plate_registrations no crezca sin límite.
+  const persistRecentDetections = () => {
+    const now = Date.now();
+    const windowMs = scannerSettingsRef.current.duplicateWindowSeconds * 1_000;
+    for (const [key, timestamp] of recentDetectionAtRef.current) {
+      if (now - timestamp >= windowMs) recentDetectionAtRef.current.delete(key);
+    }
+    void AsyncStorage.setItem(
+      RECENT_REGISTRATIONS_STORAGE_KEY,
+      JSON.stringify(Object.fromEntries(recentDetectionAtRef.current.entries())),
+    ).catch((error) => {
+      console.error('Error guardando detecciones recientes:', error);
+    });
   };
 
   const isRecentlyDetected = (key: string) => {
@@ -752,14 +809,13 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
     return lastDetectedAt !== undefined && Date.now() - lastDetectedAt < scannerSettingsRef.current.duplicateWindowSeconds * 1_000;
   };
 
-  const registerNewDetection = async (key: string) => {
+  // Síncrono en memoria: el aviso (toast+sonido) ya no espera a
+  // AsyncStorage; la escritura va en fire-and-forget dentro de
+  // persistRecentDetections. Devuelve false si es un duplicado.
+  const registerNewDetection = (key: string): boolean => {
     if (isRecentlyDetected(key)) return false;
-    const now = Date.now();
-    recentDetectionAtRef.current.set(key, now);
-    await AsyncStorage.setItem(
-      RECENT_REGISTRATIONS_STORAGE_KEY,
-      JSON.stringify(Object.fromEntries(recentDetectionAtRef.current.entries())),
-    );
+    recentDetectionAtRef.current.set(key, Date.now());
+    persistRecentDetections();
     return true;
   };
 
@@ -770,6 +826,14 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
     if (!automatic) ensureDetectionVolumeBoosted();
 
     isProcessingRef.current = true;
+    // Foto temporal de la cámara (A8/B2): se borra siempre al terminar
+    // este procesado, una vez hecho el OCR. Si la detección necesita
+    // evidencia, antes se copia a caché y la evidencia usa la copia; el
+    // original se borra igual. Si la copia falla, la evidencia usa el
+    // original y es el efecto de evidencia quien lo borra al guardar.
+    let tempPhotoUri: string | null = null;
+    let evidencePhotoUri: string | null = null;
+    let evidenceNeedsOriginal = false;
     try {
       const photo = await cameraRef.current.takePictureAsync({
         quality: 0.85,
@@ -780,12 +844,14 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
       });
 
 if (!photo.uri) {
-        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+        if (registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
           showStandardToast('No se detectó matrícula válida', 'error');
           playDetectionSound('error');
         }
 return;
 }
+
+      tempPhotoUri = photo.uri;
 
       // Cada foto: sonido de escaneo por su canal propio (precargado,
       // sin throttle de detección y sin bloquear el OCR). Fire-and-forget,
@@ -801,7 +867,7 @@ return;
 
       const candidate = extractSpanishPlateFromOcr(result);
       if (!candidate) {
-        if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+        if (registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
           showStandardToast('No se detectó matrícula válida', 'error');
           playDetectionSound('error');
         }
@@ -814,14 +880,10 @@ return;
       // muestra su toast ni consume su deduplicación de 60 s.
       let detectionToastShown = false;
       try {
-      if (!(await registerNewDetection(detectedPlate))) return;
+      if (!registerNewDetection(detectedPlate)) return;
       if (recentDetectionAtRef.current.delete(INVALID_OCR_DEDUPLICATION_KEY)) {
-        await AsyncStorage.setItem(
-          RECENT_REGISTRATIONS_STORAGE_KEY,
-          JSON.stringify(Object.fromEntries(recentDetectionAtRef.current.entries())),
-        );
+        persistRecentDetections();
       }
-      await saveDetectionForMainList(detectedPlate);
       const rule = notificationRulesRef.current[detectedPlate];
       const hasCustomAlert = Boolean(globalNotificationsRef.current && rule?.active && rule.message);
       const showCustomAlert = (locationSaved = false) => {
@@ -840,6 +902,9 @@ return;
           // (registro o personalizada) siempre tiene prioridad.
           playDetectionSound('nodetect');
         }
+        // Fase 2 (B1/B3): el historial se guarda DESPUÉS del toast+sonido,
+        // en fire-and-forget; el aviso ya no espera al I/O.
+        void saveDetectionForMainList(detectedPlate);
         return;
       }
 
@@ -860,14 +925,36 @@ return;
         showCustomToast(customMessage!);
       }
 
+      // Fase 2 (B1/B3): historial tras el toast+sonido, fire-and-forget.
+      void saveDetectionForMainList(detectedPlate);
+
       const location = await getRegistrationLocation();
 
       if (!bypassRegistrationsRef.current) {
         await saveMatchedPlateWithLocation(detectedPlate, location);
       }
 
+      // Copia de la foto para la evidencia antes de borrar el original:
+      // la evidencia se captura de forma asíncrona después del OCR, así
+      // que necesita su propia copia en caché. Si la copia falla, la
+      // evidencia usa el original y el efecto de evidencia lo borra.
+      if (saveDetectionImageRef.current && Platform.OS !== 'web') {
+        try {
+          const evidenceSrc = new File(
+            Paths.cache,
+            `evidence-src-${detectedPlate}-${Date.now()}.jpg`,
+          );
+          new File(photo.uri).copy(evidenceSrc);
+          evidencePhotoUri = evidenceSrc.uri;
+        } catch (error) {
+          console.warn('No se pudo copiar la foto para la evidencia; se usa el original:', error);
+          evidencePhotoUri = null;
+          evidenceNeedsOriginal = true;
+        }
+      }
+
       void scheduleDetectionEvidence(
-        photo.uri,
+        evidencePhotoUri ?? photo.uri,
         photo.width,
         photo.height,
         standardMessage,
@@ -888,7 +975,7 @@ return;
       }
 } catch (error) {
 console.error('Error during scan:', error);
-      if (await registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
+      if (registerNewDetection(INVALID_OCR_DEDUPLICATION_KEY)) {
         showStandardToast('No se detectó matrícula válida', 'error');
         playDetectionSound('error');
       }
@@ -898,6 +985,10 @@ console.error('Error during scan:', error);
       // segundo plano, sin esperar al audio). En vídeo el volumen se
       // mantiene subido hasta salir de ese modo.
       if (!automatic) scheduleDetectionVolumeRestore();
+      // Borrar la foto temporal de la cámara tras el OCR. La evidencia,
+      // si la hay, ya tiene su copia en caché; si la copia falló, el
+      // original lo borra el efecto de evidencia al guardar.
+      if (tempPhotoUri && !evidenceNeedsOriginal) void deleteTempFile(tempPhotoUri);
     }
   };
 
@@ -914,10 +1005,14 @@ console.error('Error during scan:', error);
       secondFrame = requestAnimationFrame(async () => {
         await new Promise((resolve) => setTimeout(resolve, 250));
 
+        // Temporales de la evidencia: se borran en el finally, tanto si
+        // el guardado en galería va bien como si falla.
+        let capturedUri: string | null = null;
+        let evidenceFile: File | null = null;
         try {
           if (!evidenceViewRef.current) return;
 
-          const capturedUri = await captureRef(evidenceViewRef.current, {
+          capturedUri = await captureRef(evidenceViewRef.current, {
             format: 'jpg',
             quality: 0.50,
             result: 'tmpfile',
@@ -927,13 +1022,20 @@ console.error('Error during scan:', error);
             throw new Error('No se pudo determinar el nombre de la evidencia.');
           }
 
-          const evidenceFile = new File(Paths.cache, detectionEvidence.fileName);
+          evidenceFile = new File(Paths.cache, detectionEvidence.fileName);
           new File(capturedUri).copy(evidenceFile);
 
           await MediaLibrary.createAssetAsync(evidenceFile.uri);
         } catch (error) {
           console.error('Error guardando evidencia de detección:', error);
         } finally {
+          // La evidencia ya está en la galería (o falló): borrar la
+          // captura de view-shot, la copia en caché y la foto de origen
+          // (copia de evidencia o, si la copia falló, el original de la
+          // cámara). createAssetAsync ya copió el archivo a la galería.
+          await deleteTempFile(capturedUri);
+          await deleteTempFile(evidenceFile?.uri);
+          await deleteTempFile(detectionEvidence.photoUri);
           setDetectionEvidence(null);
           setEvidenceImageLoaded(false);
           evidenceCaptureInProgressRef.current = false;
@@ -1046,6 +1148,10 @@ console.error('Error during scan:', error);
         setCameraEnabled(false);
         setCameraReady(false);
         setIsTorchOn(false);
+        // Fase 2 (B1): invalidar el espejo en memoria del historial; otras
+        // pestañas (Registros) pueden modificarlo mientras Cámara no está
+        // enfocada y se re-lee al volver a enfocar.
+        allDetectionsRef.current = null;
         releaseScanSound(); // salir de Cámara: liberar el scan precargado
         endVideoVolumeSession(); // salir de Cámara: restaurar el volumen
       };

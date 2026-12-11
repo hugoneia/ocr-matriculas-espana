@@ -32,6 +32,8 @@ const MAP_NEW_RECORD_KEYS_STORAGE_KEY = 'map_new_record_keys';
 const MANUAL_RECORD_KEYS_STORAGE_KEY = 'manual_detection_record_keys';
 const HOME_RECORDS_STORAGE_KEY = 'history_home_record_states';
 const PLATES_FILE_NAME = 'matriculas_detectadas.csv';
+// Fase 2 (B1/B3): mismo tope que en Cámara para el historial interno.
+const ALL_DETECTIONS_MAX_ENTRIES = 500;
 
 const getPlatesFile = () => new File(Paths.document, PLATES_FILE_NAME);
 
@@ -379,7 +381,15 @@ export default function RegistrosScreen() {
 
       const header = existingLines[0] || 'MATRÍCULA,FECHA,HORA,LATITUD/LONGITUD,LUGAR';
       const newRow = `${plate},${date},${time},"${canonicalCoordinates}",OK`;
-      await platesFile.write(`${[header, ...existingRows, newRow].join('\n')}\n`);
+      // Fase 2 (B1): append en vez de reescribir todo el CSV. Las filas
+      // existentes ya se leyeron para el control de duplicados y no se
+      // vuelven a escribir; si el archivo solo tenía la cabecera (o no
+      // existía), se escribe cabecera + fila. Formato sin cambios.
+      if (existingRows.length === 0) {
+        await platesFile.write(`${header}\n${newRow}\n`);
+      } else {
+        await platesFile.write(`${newRow}\n`, { append: true });
+      }
 
       // Marcar el registro como nuevo para el mapa.
       try {
@@ -408,9 +418,10 @@ export default function RegistrosScreen() {
           manual: true,
         });
 
+        // Fase 2 (B3): capar el historial a las últimas 500 detecciones.
         await AsyncStorage.setItem(
           ALL_DETECTIONS_STORAGE_KEY,
-          JSON.stringify(detections),
+          JSON.stringify(detections.slice(-ALL_DETECTIONS_MAX_ENTRIES)),
         );
       } catch (error) {
         console.warn('El registro se guardó en el historial, pero no en la lista interna:', error);
