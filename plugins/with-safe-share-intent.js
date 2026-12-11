@@ -266,7 +266,12 @@ function applySingletonLifecyclePatch(source) {
             instance = null
         }`;
 
-  const newBlock = `        OnCreate {
+  // Bloque generado por la versión anterior del parche: conservaba el
+  // primer módulo y luego lo anulaba al destruirse su actividad. En el
+  // salto A→B, OnCreate(B) se ejecuta antes que OnDestroy(A): B conservaba
+  // instance = A y OnDestroy(A) la ponía a null, así que B quedaba sin
+  // módulo y el intent moría en la NPE de notifyShareIntent (instance!!).
+  const oldPatchedBlock = `        OnCreate {
             // OCR_PRIMARY_MODULE_LIFECYCLE_CREATE
             if (instance == null) {
                 instance = this@ExpoShareIntentModule
@@ -286,22 +291,49 @@ function applySingletonLifecyclePatch(source) {
             }
         }`;
 
+  // El módulo más reciente asume instance sin condiciones: OnCreate se
+  // ejecuta en orden de creación de actividad, así que el último creado es
+  // el vivo. OnDestroy solo libera si el que se destruye es el propietario
+  // actual, para que la destrucción de A no anule el módulo de B.
+  const newBlock = `        OnCreate {
+            // OCR_PRIMARY_MODULE_LIFECYCLE_CREATE
+            instance = this@ExpoShareIntentModule
+            Log.i("OCRShareIntent", "Módulo principal registrado (actividad más reciente)")
+        }
+
+        OnDestroy {
+            // OCR_PRIMARY_MODULE_LIFECYCLE_DESTROY
+            if (instance === this@ExpoShareIntentModule) {
+                instance = null
+                Log.i("OCRShareIntent", "Módulo principal liberado")
+            } else {
+                Log.i("OCRShareIntent", "Se ignora destrucción de módulo no propietario")
+            }
+        }`;
+
   if (source.includes(marker)) {
     const valid =
-      source.includes("if (instance == null)") &&
+      source.includes("Módulo principal registrado (actividad más reciente)") &&
+      source.includes("instance = this@ExpoShareIntentModule") &&
       source.includes("instance === this@ExpoShareIntentModule") &&
-      source.includes("Se conserva el módulo principal existente") &&
-      source.includes("Se ignora destrucción de módulo no propietario");
+      source.includes("Se ignora destrucción de módulo no propietario") &&
+      !source.includes("Se conserva el módulo principal existente");
 
-    if (!valid) {
-      throw new Error("El parche de ciclo de vida existente está incompleto.");
+    if (valid) {
+      if (source.includes(oldBlock)) {
+        throw new Error("Hay un bloque de ciclo de vida antiguo sin transformar.");
+      }
+
+      return source;
     }
 
-    if (source.includes(oldBlock)) {
-      throw new Error("Hay un bloque de ciclo de vida antiguo sin transformar.");
+    // Versión anterior del parche (conservaba el primero): migrar al
+    // nuevo bloque en el que el módulo más reciente asume instance.
+    if (source.includes(oldPatchedBlock)) {
+      return source.replace(oldPatchedBlock, newBlock);
     }
 
-    return source;
+    throw new Error("El parche de ciclo de vida existente está incompleto.");
   }
 
   const matches = source.split(oldBlock).length - 1;
@@ -315,10 +347,73 @@ function applySingletonLifecyclePatch(source) {
   return source.replace(oldBlock, newBlock);
 }
 
+function applyNotifyNullGuardPatch(source) {
+  const marker = "OCR_NOTIFY_NULL_GUARD";
+
+  const oldBlock = `        private fun notifyShareIntent(value: Any) {
+            notifyState("pending")
+            instance!!.sendEvent("onChange", mapOf("value" to value))
+        }
+        private fun notifyState(state: String) {
+            instance!!.sendEvent("onStateChange", mapOf("value" to state))
+        }
+        private fun notifyError(message: String) {
+            instance!!.sendEvent("onError", mapOf("value" to message))
+        }`;
+
+  // Si instance es null no hay módulo vivo al que emitir: se avisa en log
+  // en vez de morir en una NPE silenciosa (instance!!) que pierde el
+  // intent sin dejar rastro en JS. Con el ciclo de vida endurecido
+  // (el módulo más reciente asume instance) este caso no debería darse
+  // en el salto A→B; la guarda es defensa en profundidad.
+  const newBlock = `        private fun notifyShareIntent(value: Any) {
+            // ${marker}: sin módulo no hay a quién emitir; se registra el
+            // aviso en vez de morir en una NPE silenciosa (instance!!).
+            if (instance == null) {
+                Log.w("OCRShareIntent", "notifyShareIntent sin módulo registrado (instance == null); intent no entregado")
+                return
+            }
+            notifyState("pending")
+            instance!!.sendEvent("onChange", mapOf("value" to value))
+        }
+        private fun notifyState(state: String) {
+            val current = instance ?: return
+            current.sendEvent("onStateChange", mapOf("value" to state))
+        }
+        private fun notifyError(message: String) {
+            val current = instance ?: return
+            current.sendEvent("onError", mapOf("value" to message))
+        }`;
+
+  if (source.includes(marker)) {
+    const valid =
+      source.includes("notifyShareIntent sin módulo registrado (instance == null)") &&
+      countText(source, "val current = instance ?: return") === 2 &&
+      !source.includes(oldBlock);
+
+    if (!valid) {
+      throw new Error("La guarda anti-NPE de notify existente está incompleta.");
+    }
+
+    return source;
+  }
+
+  const matches = source.split(oldBlock).length - 1;
+
+  if (matches !== 1) {
+    throw new Error(
+      "No se reconoce exactamente un bloque notifyShareIntent/notifyState/notifyError original; encontrados: " + matches
+    );
+  }
+
+  return source.replace(oldBlock, newBlock);
+}
+
 function applyPatch(source) {
   let result = source;
   result = applyNullableTargetFilePatch(result);
   result = applySingletonLifecyclePatch(result);
+  result = applyNotifyNullGuardPatch(result);
 
   const baseMarker = "OCR_SAFE_SHARE_INTENT_PATCH";
   const hotMarker = "OCR_NO_RELAUNCH_ON_NEW_INTENT";
