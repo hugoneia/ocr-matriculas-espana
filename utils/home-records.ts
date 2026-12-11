@@ -27,6 +27,10 @@ function newId(index: number, identity: HomeRecordIdentity): string {
   return `home-${index}-${identity.plate}-${identity.date}-${identity.time}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function identityKey(identity: HomeRecordIdentity): string {
+  return [identity.plate, identity.date, identity.time].join('|');
+}
+
 export function normalizeHomeRecordStates(rawValue: string | null, rows: string[]): HomeRecordState[] {
   let previous: unknown[] = [];
   try {
@@ -36,15 +40,35 @@ export function normalizeHomeRecordStates(rawValue: string | null, rows: string[
     previous = [];
   }
 
+  // A10: casar por identidad (matrícula+fecha+hora), no por posición.
+  // Al borrar o reordenar filas, el índice cambiaba y la marca de
+  // domicilio se perdía o se asignaba a otra fila; además cada carga
+  // generaba ids nuevos (Math.random) y reescribía los estados aunque
+  // nada hubiera cambiado. Con identidad estable, la reconciliación es
+  // idempotente y la comparación JSON de la carga ya no reescribe.
+  const previousByIdentity = new Map<string, Record<string, unknown>>();
+  for (const candidate of previous) {
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    const record = candidate as Record<string, unknown>;
+    if (
+      typeof record.plate !== 'string' ||
+      typeof record.date !== 'string' ||
+      typeof record.time !== 'string'
+    ) continue;
+    const key = identityKey({
+      plate: record.plate.trim().toUpperCase(),
+      date: record.date.trim(),
+      time: record.time.trim(),
+    });
+    if (!previousByIdentity.has(key)) previousByIdentity.set(key, record);
+  }
+
   const homes = new Set<string>();
   return rows.map((line, index) => {
     const identity = identityFromLine(line);
-    const candidate = previous[index];
-    const valid = candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
-      && (candidate as Record<string, unknown>).plate === identity.plate
-      && (candidate as Record<string, unknown>).date === identity.date
-      && (candidate as Record<string, unknown>).time === identity.time;
-    const stored = valid ? candidate as Record<string, unknown> : null;
+    // Consumir la entrada: dos filas con la misma identidad no comparten id.
+    const stored = previousByIdentity.get(identityKey(identity)) ?? null;
+    if (stored) previousByIdentity.delete(identityKey(identity));
     const id = stored && typeof stored.id === 'string' && stored.id
       ? stored.id : newId(index, identity);
     const isHome = stored?.isHome === true && !!identity.plate && !homes.has(identity.plate);
