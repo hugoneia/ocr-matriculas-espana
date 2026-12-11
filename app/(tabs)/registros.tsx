@@ -109,6 +109,10 @@ export default function RegistrosScreen() {
   const [lastImportNewCount, setLastImportNewCount] = useState<number | null>(null);
   const [showManualEntryModal, setShowManualEntryModal] = useState(false);
   const [manualPlate, setManualPlate] = useState('');
+  // A15: el placeholder muestra "1234 BCD" con espacio, pero la matrícula
+  // válida es "1234BCD" (7 caracteres). Quitar los espacios antes de
+  // validar, en el guardado y en las comprobaciones del formulario.
+  const normalizedManualPlate = manualPlate.replace(/\s/g, '').toUpperCase();
   const [manualCoordinates, setManualCoordinates] = useState('');
   const [manualDate, setManualDate] = useState('');
   const [manualTime, setManualTime] = useState('');
@@ -287,7 +291,7 @@ export default function RegistrosScreen() {
   };
 
   const handleSaveManualEntry = async () => {
-    const plate = manualPlate.trim().toUpperCase();
+    const plate = normalizedManualPlate;
     const date = manualDate.trim();
     const time = manualTime.trim();
 
@@ -1299,7 +1303,7 @@ export default function RegistrosScreen() {
         coordinates={manualCoordinates}
         date={manualDate}
         time={manualTime}
-        isPlateInRegistry={manualPlate.trim().toUpperCase() in importedPlates}
+        isPlateInRegistry={normalizedManualPlate in importedPlates}
         onPlateChange={setManualPlate}
         onCoordinatesChange={setManualCoordinates}
         onDateChange={setManualDate}

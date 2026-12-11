@@ -55,6 +55,9 @@ export function ManualEntryModal({
   onCloseDialog,
 }: ManualEntryModalProps) {
   const styles = useMemo(() => createStyles(colors), [colors]);
+  // A15: el placeholder es "1234 BCD" con espacio; la validación y el
+  // borde usan la matrícula sin espacios ("1234BCD", 7 caracteres).
+  const normalizedPlate = plate.replace(/\s/g, '').toUpperCase();
 
   return (
     <Modal
@@ -79,12 +82,12 @@ export function ManualEntryModal({
             <TextInput
               style={[
                 styles.textInput,
-                plate.trim().length > 0 &&
-                !isValidSpanishPlate(plate)
+                normalizedPlate.length > 0 &&
+                !isValidSpanishPlate(normalizedPlate)
                   ? styles.textInputInvalid
-                  : plate.trim().length > 0 && isPlateInRegistry
+                  : normalizedPlate.length > 0 && isPlateInRegistry
                     ? styles.textInputInRegistry
-                    : plate.trim().length > 0
+                    : normalizedPlate.length > 0
                       ? styles.textInputValid
                       : null,
               ]}
@@ -93,17 +96,17 @@ export function ManualEntryModal({
               placeholder="Ej.: 1234 BCD"
               autoCapitalize="characters"
               autoCorrect={false}
-              maxLength={7}
+              maxLength={8}
             />
 
-            {plate.trim().length > 0 &&
-              !isValidSpanishPlate(plate) && (
+            {normalizedPlate.length > 0 &&
+              !isValidSpanishPlate(normalizedPlate) && (
                 <Text style={styles.validationErrorText}>
                   Introduce 4 números y 3 letras válidas.
                 </Text>
               )}
 
-            {isValidSpanishPlate(plate) &&
+            {isValidSpanishPlate(normalizedPlate) &&
               !isPlateInRegistry && (
                 <Text style={styles.validationWarningText}>
                   Esta matrícula no figura en el registro importado. Puedes continuar y guardar la detección manual.
