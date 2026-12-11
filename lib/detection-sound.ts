@@ -9,27 +9,50 @@
 //     curso, el resto de sonidos dentro de 400 ms se descarta (en vídeo
 //     llega una foto cada 0,5-1 s y no se pueden acumular).
 //   * Canal de escaneo (scan): suena en cada foto, manual y vídeo. NO pasa
-//     por el canal de detección: el throttle de 400 ms y el Sound único lo
+//     por el canal de detección: el throttle de 400 ms y el player único lo
 //     bloquearían y, peor, un scan en curso impediría alert/nodetect/error.
-//     Es un único Sound precargado una sola vez (al enfocar Cámara / entrar
-//     en vídeo) y reutilizado con playFromPositionAsync(0): sin createAsync
+//     Es un único player precargado una sola vez (al enfocar Cámara / entrar
+//     en vídeo) y reutilizado con seekTo(0) + play(): sin crear un player
 //     por foto y sin throttle de detección. Si suena un sonido de detección
 //     (o está activo), el scan se corta o no se lanza; nunca al revés.
-// - activeSound se libera tras la parte audible (400 ms alert/error,
+// - activePlayer se libera tras la parte audible (400 ms alert/error,
 //   200 ms nodetect), no al fin del archivo: alert.mp3 tiene ~1,8 s de cola
 //   silenciosa y lo mantenía ocupado ~2,1 s, bloqueando cualquier nodetect
 //   en ese tiempo. Solo se liberan las referencias; la cola silenciosa
-//   sigue sonando (inaudible) y el sonido se descarga en didJustFinish.
+//   sigue sonando (inaudible) y el player se libera en didJustFinish.
 // - El volumen se restaura con temporizador en segundo plano, nunca con
 //   await al final de la reproducción.
 // - El interruptor "Sonido detecciones" (apagado por defecto) es la única
 //   puerta: apagado, ningún sonido ni cambio de volumen.
 //
-// El sonido va por el stream de música (expo-av): el modo silencio de
+// El sonido va por el stream de música (expo-audio): el modo silencio de
 // Android no silencia la música, solo hay que subir el volumen multimedia.
 // No se toca el modo timbre ni No Molestar.
+//
+// Fase 4 (C17): migrado de expo-av a expo-audio 1.1.x. Diferencias con
+// expo-av que afectan a este módulo:
+// - createAudioPlayer(source) es síncrono: crea el player y empieza a
+//   cargar en segundo plano; play() ya se puede llamar (el nativo arranca
+//   al terminar la carga). La creación y la asignación del player activo
+//   son atómicas en la misma llamada, así que desaparece la carrera A14:
+//   ya no hay "creación en vuelo" que interrumpir (sin pendingKind ni
+//   pendingGeneration) ni player huérfano que liberar al resolver.
+// - Sound -> AudioPlayer: playAsync() -> play(), stopAsync() -> pause(),
+//   playFromPositionAsync(ms) -> seekTo(s) + play(), unloadAsync() ->
+//   remove(). En expo-audio 1.1.x no existe release(): remove() es la
+//   forma documentada de liberar el player.
+// - setOnPlaybackStatusUpdate(cb) -> addListener('playbackStatusUpdate',
+//   cb) con status.didJustFinish; la suscripción se guarda para poder
+//   retirarla al interrumpir el sonido activo.
+// - seekTo usa segundos (playFromPositionAsync usaba ms); aquí siempre
+//   es 0, así que el valor no cambia.
+// - expo-audio no reinicia la posición al terminar: un player que llega
+//   al final queda pausado al final, por eso el scan hace seekTo(0)
+//   antes de cada play(). Los players de detección son de un solo uso y
+//   se liberan al terminar, así que no les afecta.
 import { Platform } from 'react-native';
-import { Audio } from 'expo-av';
+import { createAudioPlayer } from 'expo-audio';
+import type { AudioPlayer, AudioStatus } from 'expo-audio';
 import { VolumeManager } from 'react-native-volume-manager';
 
 export type DetectionSoundKind = 'alert' | 'nodetect' | 'error';
@@ -38,9 +61,9 @@ const ALERT_SOUND = require('@/assets/sounds/alert.mp3'); // en registro o alert
 const NODETECT_SOUND = require('@/assets/sounds/nodetect.mp3'); // sin registro y sin alerta personalizada
 const ERROR_SOUND = require('@/assets/sounds/error.mp3'); // no se detectó matrícula válida
 const SCAN_SOUND = require('@/assets/sounds/scan.mp3'); // cada foto mientras escanea
-const MIN_INTERVAL_MS = 400; // throttle entre sonidos: menor que el intervalo de vídeo (500 ms) para no descartar detecciones alternas de matrículas distintas; un sonido en curso sigue bloqueando por activeSound
+const MIN_INTERVAL_MS = 400; // throttle entre sonidos: menor que el intervalo de vídeo (500 ms) para no descartar detecciones alternas de matrículas distintas; un sonido en curso sigue bloqueando por activePlayer
 // Ventana audible de cada sonido: pasado este tiempo solo se liberan las
-// referencias de activeSound (la cola silenciosa restante no se corta de
+// referencias de activePlayer (la cola silenciosa restante no se corta de
 // forma audible: alert suena fuerte ~300 ms, nodetect dura 144 ms en total).
 const AUDIBLE_WINDOW_MS: Record<DetectionSoundKind, number> = { alert: 400, nodetect: 200, error: 400 };
 const RESTORE_DELAY_MS = 1_500; // restaurar el volumen 1,5 s tras iniciar la reproducción
@@ -57,41 +80,34 @@ let restoreTimer: ReturnType<typeof setTimeout> | null = null;
 let videoSession = false;
 
 let lastPlayAt = 0;
-let activeSound: Audio.Sound | null = null;
+let activePlayer: AudioPlayer | null = null;
 let activeKind: DetectionSoundKind | null = null;
+let activeStatusSub: { remove: () => void } | null = null;
 
-// A14: sonido "en creación": createAsync en vuelo sin activeSound aún.
-// pendingKind marca su tipo para que la prioridad (alert/error sobre
-// nodetect) se aplique también ahí; pendingGeneration cancela una
-// creación en vuelo cuando la interrumpe otro sonido.
-let pendingKind: DetectionSoundKind | null = null;
-let pendingGeneration = 0;
-
-// A14: descarga centralizada con guarda: un mismo Sound nunca se descarga
-// dos veces (stopActiveSound, didJustFinish y la cancelación de una
-// creación en vuelo podían coincidir sobre el mismo sonido).
-const unloadedSounds = new WeakSet<Audio.Sound>();
-const unloadSoundOnce = async (sound: Audio.Sound) => {
-  if (unloadedSounds.has(sound)) return;
-  unloadedSounds.add(sound);
+// Descarga centralizada con guarda: un mismo player nunca se libera dos
+// veces (stopActivePlayer y didJustFinish podían coincidir sobre el mismo
+// player). Con la creación síncrona ya no hay huérfanos en vuelo (A14),
+// pero la guarda sigue cubriendo la doble liberación del player activo.
+const releasedPlayers = new WeakSet<AudioPlayer>();
+const releasePlayerOnce = (player: AudioPlayer) => {
+  if (releasedPlayers.has(player)) return;
+  releasedPlayers.add(player);
   try {
-    await sound.stopAsync();
+    player.pause();
   } catch {
     /* ya parado */
   }
   try {
-    await sound.unloadAsync();
+    player.remove();
   } catch {
-    /* ya descargado */
+    /* ya liberado */
   }
 };
 
-// Canal de escaneo: un único Sound precargado y reutilizado. Separado del
+// Canal de escaneo: un único player precargado y reutilizado. Separado del
 // canal de detección para que ni el throttle ni un sonido en curso lo
 // bloqueen, y para que un scan nunca pueda impedir alert/nodetect/error.
-let scanSound: Audio.Sound | null = null;
-let scanSoundLoading = false;
-let scanSoundGeneration = 0; // subir en releaseScanSound: una precarga en vuelo no debe asignar un sonido ya liberado
+let scanPlayer: AudioPlayer | null = null;
 
 const clearRestoreTimer = () => {
   if (restoreTimer) {
@@ -146,73 +162,60 @@ export const scheduleDetectionVolumeRestore = () => {
   restoreTimer = setTimeout(() => restoreDetectionVolume(), RESTORE_DELAY_MS);
 };
 
-/** Precarga el sonido de escaneo una sola vez. Fire-and-forget. No-op si el interruptor está apagado, en web, o si ya está cargado/cargando. */
+/** Precarga el sonido de escaneo una sola vez. Síncrono (createAudioPlayer no es async). No-op si el interruptor está apagado, en web, o si ya está cargado. */
 export const preloadScanSound = () => {
-  if (!enabled || Platform.OS === 'web' || scanSound || scanSoundLoading) return;
-  scanSoundLoading = true;
-  const generation = scanSoundGeneration;
-  void (async () => {
-    try {
-      const { sound } = await Audio.Sound.createAsync(SCAN_SOUND);
-      // Sin descarga al terminar: el Sound se reutiliza en cada foto con
-      // playFromPositionAsync(0); se libera con releaseScanSound().
-      if (generation === scanSoundGeneration) {
-        scanSound = sound;
-      } else {
-        // Se liberó mientras cargaba: descargar el sonido huérfano.
-        await sound.unloadAsync().catch(() => {
-          /* ya descargado */
-        });
-      }
-    } catch (error) {
-      console.error('Error precargando sonido de escaneo:', error);
-    } finally {
-      scanSoundLoading = false;
-    }
-  })();
+  if (!enabled || Platform.OS === 'web' || scanPlayer) return;
+  try {
+    scanPlayer = createAudioPlayer(SCAN_SOUND);
+    // Sin liberación al terminar: el player se reutiliza en cada foto con
+    // seekTo(0) + play(); se libera con releaseScanSound().
+  } catch (error) {
+    console.error('Error precargando sonido de escaneo:', error);
+  }
 };
 
-/** Corta el sonido de escaneo si está sonando, sin descargarlo (se reutiliza). Fire-and-forget. */
+/** Corta el sonido de escaneo si está sonando, sin liberarlo (se reutiliza). */
 export const stopScanSound = () => {
-  const sound = scanSound;
-  if (!sound) return;
-  void sound.stopAsync().catch(() => {
+  const player = scanPlayer;
+  if (!player) return;
+  try {
+    player.pause();
+    // seekTo devuelve una promesa: fire-and-forget, sin await. La
+    // siguiente foto vuelve a hacer seekTo(0) antes de play() de todos
+    // modos; esto solo deja el player al inicio si se corta a mitad.
+    void player.seekTo(0);
+  } catch {
     /* ya parado */
-  });
+  }
 };
 
-/** Descarga el sonido de escaneo precargado. Al salir de Cámara / ir a segundo plano. Fire-and-forget. */
+/** Descarga el sonido de escaneo precargado. Al salir de Cámara / ir a segundo plano. */
 export const releaseScanSound = () => {
-  const sound = scanSound;
-  scanSound = null;
-  scanSoundLoading = false;
-  scanSoundGeneration++;
-  if (!sound) return;
-  void (async () => {
-    try {
-      await sound.stopAsync();
-    } catch {
-      /* ya parado */
-    }
-    try {
-      await sound.unloadAsync();
-    } catch {
-      /* ya descargado */
-    }
-  })();
+  const player = scanPlayer;
+  scanPlayer = null;
+  if (!player) return;
+  releasePlayerOnce(player);
 };
 
-/** Sonido de cada foto mientras se escanea (manual y vídeo). Fire-and-forget, sin await ni throttle de detección: reutiliza el Sound precargado. No suena si hay un sonido de detección activo; si aún no está precargado, inicia la precarga y sonará en la siguiente foto. */
+/** Sonido de cada foto mientras se escanea (manual y vídeo). Fire-and-forget, sin await ni throttle de detección: reutiliza el player precargado. No suena si hay un sonido de detección activo; si aún no está precargado, inicia la precarga y sonará en la siguiente foto. */
 export const playScanSound = () => {
   if (!enabled || Platform.OS === 'web') return;
-  if (activeSound) return; // un sonido de detección tiene prioridad: el scan no se lanza
+  if (activePlayer) return; // un sonido de detección tiene prioridad: el scan no se lanza
   ensureDetectionVolumeBoosted(); // por si llega sin pasar por la ventana de subida
-  const sound = scanSound;
-  if (!sound) {
+  const player = scanPlayer;
+  if (!player) {
     preloadScanSound();
     return;
   }
-  void sound.playFromPositionAsync(0).catch((error) => console.error('Error reproduciendo sonido de escaneo:', error));
+  try {
+    // seekTo(0) + play() es el patrón documentado de expo-audio para
+    // reutilizar un player de efecto corto (antes playFromPositionAsync(0),
+    // en ms; seekTo va en segundos, pero el valor es 0 en ambos casos).
+    void player.seekTo(0);
+    player.play();
+  } catch (error) {
+    console.error('Error reproduciendo sonido de escaneo:', error);
+  }
 };
 
 /** Modo vídeo: mantener el volumen subido mientras dure. Modo manual: no llamar. */
@@ -228,12 +231,20 @@ export const endVideoVolumeSession = () => {
   restoreDetectionVolume();
 };
 
-const stopActiveSound = async () => {
-  const sound = activeSound;
-  activeSound = null;
+const stopActivePlayer = () => {
+  const player = activePlayer;
+  activePlayer = null;
   activeKind = null;
-  if (!sound) return;
-  await unloadSoundOnce(sound);
+  if (activeStatusSub) {
+    try {
+      activeStatusSub.remove();
+    } catch {
+      /* ya retirada */
+    }
+    activeStatusSub = null;
+  }
+  if (!player) return;
+  releasePlayerOnce(player);
 };
 
 /** Reproduce alert/nodetect/error sin bloquear al llamador. Un alert o un error interrumpe un nodetect en curso; el resto de sonidos simultáneos se descarta. Cortar el scan en curso tiene prioridad sobre sonar: el aviso no espera. */
@@ -242,18 +253,13 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
   stopScanSound(); // si suena el scan, cortarlo: el sonido de detección manda
   ensureDetectionVolumeBoosted(); // por si el sonido llega sin pasar por la ventana de subida
   const now = Date.now();
-  // A14: la prioridad se aplica también a una creación en vuelo
-  // (pendingKind), no solo a un sonido ya activo.
-  const inFlightKind = activeKind ?? pendingKind;
-  if (activeSound || pendingKind) {
-    if ((kind === 'alert' || kind === 'error') && inFlightKind === 'nodetect') {
-      // Interrumpir también la creación en vuelo: su sonido se descarga
-      // al resolver, sin llegar a sonar ni a asignarse como activo.
-      if (activeSound) void stopActiveSound();
-      if (pendingKind) {
-        pendingGeneration++;
-        pendingKind = null;
-      }
+  // Con createAudioPlayer síncrono no hay creación en vuelo: la prioridad
+  // se decide solo sobre el player activo (antes, A14, también sobre
+  // pendingKind). La creación y la asignación son atómicas, así que dos
+  // llamadas no pueden asignar activePlayer dos veces ni dejar huérfanos.
+  if (activePlayer) {
+    if ((kind === 'alert' || kind === 'error') && activeKind === 'nodetect') {
+      stopActivePlayer(); // interrumpe el nodetect en curso y lo libera
     } else {
       return; // throttle: no apilar sonidos en vídeo (foto cada 0,5-1 s)
     }
@@ -261,57 +267,60 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
     return;
   }
   lastPlayAt = now;
-  const generation = pendingGeneration;
-  pendingKind = kind;
-  void (async () => {
-    let createdSound: Audio.Sound | null = null;
-    try {
-      const source = kind === 'alert' ? ALERT_SOUND : kind === 'error' ? ERROR_SOUND : NODETECT_SOUND;
-      const { sound } = await Audio.Sound.createAsync(source);
-      createdSound = sound;
-      if (generation !== pendingGeneration) {
-        // Cancelado mientras se creaba (lo interrumpió otro sonido):
-        // descargar el huérfano sin asignarlo ni reproducirlo.
-        await unloadSoundOnce(sound);
-        return;
-      }
-      pendingKind = null;
-      activeSound = sound;
-      activeKind = kind;
-      sound.setOnPlaybackStatusUpdate((status) => {
-        if (status.isLoaded && status.didJustFinish) {
-          void (async () => {
-            if (activeSound === sound) {
-              activeSound = null;
-              activeKind = null;
-            }
-            await unloadSoundOnce(sound);
-          })();
+  let player: AudioPlayer | null = null;
+  try {
+    const source = kind === 'alert' ? ALERT_SOUND : kind === 'error' ? ERROR_SOUND : NODETECT_SOUND;
+    player = createAudioPlayer(source);
+    activePlayer = player;
+    activeKind = kind;
+    const sub = player.addListener('playbackStatusUpdate', (status: AudioStatus) => {
+      if (status.didJustFinish) {
+        // Retirar la suscripción propia (no la activa: puede ser ya de
+        // otro sonido si este terminó tras soltar las referencias).
+        if (activeStatusSub === sub) activeStatusSub = null;
+        try {
+          sub.remove();
+        } catch {
+          /* ya retirada */
         }
-      });
-      await sound.playAsync();
-      // Liberar activeSound tras la parte audible, no al fin del archivo
-      // (ver cabecera): si ya no es el sonido activo, no tocar nada.
-      setTimeout(() => {
-        if (activeSound === sound) {
-          activeSound = null;
+        if (activePlayer === player) {
+          activePlayer = null;
           activeKind = null;
         }
-      }, AUDIBLE_WINDOW_MS[kind]);
-      // Manual: restaurar tras la reproducción con temporizador, sin await.
-      // Vídeo: no restaurar; el volumen se mantiene hasta endVideoVolumeSession().
-      if (!videoSession) {
-        scheduleDetectionVolumeRestore();
+        releasePlayerOnce(player);
       }
-    } catch (error) {
-      console.error('Error reproduciendo sonido de detección:', error);
-      // A14: solo limpiar lo propio de este intento: otro sonido puede
-      // haberse activado mientras este fallaba.
-      if (generation === pendingGeneration && pendingKind === kind) pendingKind = null;
-      if (createdSound && activeSound === createdSound) {
-        activeSound = null;
+    });
+    activeStatusSub = sub;
+    player.play();
+    // Liberar activePlayer tras la parte audible, no al fin del archivo
+    // (ver cabecera): si ya no es el player activo, no tocar nada.
+    setTimeout(() => {
+      if (activePlayer === player) {
+        activePlayer = null;
         activeKind = null;
       }
+    }, AUDIBLE_WINDOW_MS[kind]);
+    // Manual: restaurar tras la reproducción con temporizador, sin await.
+    // Vídeo: no restaurar; el volumen se mantiene hasta endVideoVolumeSession().
+    if (!videoSession) {
+      scheduleDetectionVolumeRestore();
     }
-  })();
+  } catch (error) {
+    console.error('Error reproduciendo sonido de detección:', error);
+    // Solo limpiar lo propio de este intento: si el fallo llega tras
+    // asignar el player activo, liberarlo para no dejarlo roto y activo.
+    if (player && activePlayer === player) {
+      activePlayer = null;
+      activeKind = null;
+      if (activeStatusSub) {
+        try {
+          activeStatusSub.remove();
+        } catch {
+          /* ya retirada */
+        }
+        activeStatusSub = null;
+      }
+      releasePlayerOnce(player);
+    }
+  }
 };

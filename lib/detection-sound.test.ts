@@ -1,35 +1,40 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// react-native, expo-av y react-native-volume-manager son dependencias
+// react-native, expo-audio y react-native-volume-manager son dependencias
 // nativas: se mockean para probar la lógica (throttle, prioridades y
 // canales) en entorno node. Los `require("@/assets/sounds/*.mp3")` del
 // módulo se resuelven con el alias `@` de vitest.config.ts y vitest los
 // trata como assets (devuelve su ruta), sin cargar audio real.
-const createdSounds = vi.hoisted(() => [] as any[]);
+const createdPlayers = vi.hoisted(() => [] as any[]);
 
 const volumeMocks = vi.hoisted(() => ({
   getVolume: vi.fn(async () => ({ volume: 0.5 })),
   setVolume: vi.fn(async () => undefined),
 }));
 
+// Fase 4 (C17): expo-audio crea el player de forma síncrona con
+// createAudioPlayer (antes expo-av, Audio.Sound.createAsync): el mock
+// devuelve el player directamente, sin promesa. play/pause/seekTo/remove
+// son los métodos de AudioPlayer 1.1.x; addListener devuelve una
+// suscripción con remove() (didJustFinish no se emite en estos tests).
 const audioMocks = vi.hoisted(() => {
-  const createAsync = vi.fn(async () => {
-    const sound = {
-      playAsync: vi.fn(async () => undefined),
-      playFromPositionAsync: vi.fn(async () => undefined),
-      stopAsync: vi.fn(async () => undefined),
-      unloadAsync: vi.fn(async () => undefined),
-      setOnPlaybackStatusUpdate: vi.fn(),
+  const createAudioPlayer = vi.fn(() => {
+    const player = {
+      play: vi.fn(() => undefined),
+      pause: vi.fn(() => undefined),
+      seekTo: vi.fn(async () => undefined),
+      remove: vi.fn(() => undefined),
+      addListener: vi.fn(() => ({ remove: vi.fn() })),
     };
-    createdSounds.push(sound);
-    return { sound };
+    createdPlayers.push(player);
+    return player;
   });
-  return { createAsync };
+  return { createAudioPlayer };
 });
 
 vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
-vi.mock("expo-av", () => ({
-  Audio: { Sound: { createAsync: audioMocks.createAsync } },
+vi.mock("expo-audio", () => ({
+  createAudioPlayer: audioMocks.createAudioPlayer,
 }));
 vi.mock("react-native-volume-manager", () => ({
   VolumeManager: volumeMocks,
@@ -45,16 +50,16 @@ const flush = async () => {
 };
 
 const soundSource = (index: number): string =>
-  String(audioMocks.createAsync.mock.calls[index][0]);
+  String(audioMocks.createAudioPlayer.mock.calls[index][0]);
 
 let mod: typeof import("./detection-sound");
 
 beforeEach(async () => {
   // Estado nuevo del módulo en cada test (enabled, lastPlayAt,
-  // activeSound, scanSound): sin esto los tests se contaminan.
+  // activePlayer, scanPlayer): sin esto los tests se contaminan.
   vi.resetModules();
-  createdSounds.length = 0;
-  audioMocks.createAsync.mockClear();
+  createdPlayers.length = 0;
+  audioMocks.createAudioPlayer.mockClear();
   volumeMocks.getVolume.mockClear();
   volumeMocks.setVolume.mockClear();
   vi.useFakeTimers();
@@ -70,7 +75,7 @@ describe("playDetectionSound", () => {
     mod.playDetectionSound("alert");
     await flush();
 
-    expect(audioMocks.createAsync).not.toHaveBeenCalled();
+    expect(audioMocks.createAudioPlayer).not.toHaveBeenCalled();
     expect(volumeMocks.getVolume).not.toHaveBeenCalled();
   });
 
@@ -79,9 +84,9 @@ describe("playDetectionSound", () => {
     mod.playDetectionSound("alert");
     await flush();
 
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
     expect(soundSource(0)).toContain("alert");
-    expect(createdSounds[0].playAsync).toHaveBeenCalledTimes(1);
+    expect(createdPlayers[0].play).toHaveBeenCalledTimes(1);
     expect(volumeMocks.getVolume).toHaveBeenCalled();
     expect(volumeMocks.setVolume).toHaveBeenCalledWith(1.0, {
       type: "music",
@@ -98,28 +103,29 @@ describe("playDetectionSound", () => {
     // Sonido en curso: el segundo alert se descarta.
     mod.playDetectionSound("alert");
     await flush();
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
 
     // Pasada la ventana audible (400 ms) y el throttle, vuelve a sonar.
     await vi.advanceTimersByTimeAsync(500);
     mod.playDetectionSound("alert");
     await flush();
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(2);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(2);
   });
 
   it("alert interrumpe un nodetect en curso", async () => {
     mod.setDetectionSoundEnabled(true);
     mod.playDetectionSound("nodetect");
     await flush();
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
-    const nodetectSound = createdSounds[0];
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
+    const nodetectPlayer = createdPlayers[0];
 
     mod.playDetectionSound("alert");
     await flush();
 
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(2);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(2);
     expect(soundSource(1)).toContain("alert");
-    expect(nodetectSound.stopAsync).toHaveBeenCalled();
+    expect(nodetectPlayer.pause).toHaveBeenCalled();
+    expect(nodetectPlayer.remove).toHaveBeenCalled();
   });
 
   it("error interrumpe un nodetect en curso", async () => {
@@ -130,9 +136,10 @@ describe("playDetectionSound", () => {
     mod.playDetectionSound("error");
     await flush();
 
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(2);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(2);
     expect(soundSource(1)).toContain("error");
-    expect(createdSounds[0].stopAsync).toHaveBeenCalled();
+    expect(createdPlayers[0].pause).toHaveBeenCalled();
+    expect(createdPlayers[0].remove).toHaveBeenCalled();
   });
 
   it("nodetect no interrumpe un alert en curso", async () => {
@@ -143,8 +150,9 @@ describe("playDetectionSound", () => {
     mod.playDetectionSound("nodetect");
     await flush();
 
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
-    expect(createdSounds[0].stopAsync).not.toHaveBeenCalled();
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
+    expect(createdPlayers[0].pause).not.toHaveBeenCalled();
+    expect(createdPlayers[0].remove).not.toHaveBeenCalled();
   });
 });
 
@@ -153,7 +161,7 @@ describe("canal de escaneo (scan)", () => {
     mod.playScanSound();
     await flush();
 
-    expect(audioMocks.createAsync).not.toHaveBeenCalled();
+    expect(audioMocks.createAudioPlayer).not.toHaveBeenCalled();
   });
 
   it("precarga el sonido en la primera foto y lo reutiliza en las siguientes", async () => {
@@ -161,14 +169,17 @@ describe("canal de escaneo (scan)", () => {
 
     mod.playScanSound();
     await flush();
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
     expect(soundSource(0)).toContain("scan");
 
     mod.playScanSound();
     await flush();
-    expect(audioMocks.createAsync).toHaveBeenCalledTimes(1);
-    expect(createdSounds[0].playFromPositionAsync).toHaveBeenCalledTimes(1);
-    expect(createdSounds[0].playFromPositionAsync).toHaveBeenCalledWith(0);
+    expect(audioMocks.createAudioPlayer).toHaveBeenCalledTimes(1);
+    // seekTo(0) + play(): el patrón de expo-audio para reutilizar un
+    // player de efecto corto (antes playFromPositionAsync(0), en ms).
+    expect(createdPlayers[0].seekTo).toHaveBeenCalledTimes(1);
+    expect(createdPlayers[0].seekTo).toHaveBeenCalledWith(0);
+    expect(createdPlayers[0].play).toHaveBeenCalledTimes(1);
   });
 
   it("un sonido de detección activo bloquea el scan", async () => {
@@ -179,7 +190,7 @@ describe("canal de escaneo (scan)", () => {
     // Segunda foto: el scan ya está precargado y suena.
     mod.playScanSound();
     await flush();
-    expect(createdSounds[0].playFromPositionAsync).toHaveBeenCalledTimes(1);
+    expect(createdPlayers[0].play).toHaveBeenCalledTimes(1);
 
     mod.playDetectionSound("alert");
     await flush();
@@ -187,6 +198,6 @@ describe("canal de escaneo (scan)", () => {
     // Con la alerta activa, el scan no se lanza.
     mod.playScanSound();
     await flush();
-    expect(createdSounds[0].playFromPositionAsync).toHaveBeenCalledTimes(1);
+    expect(createdPlayers[0].play).toHaveBeenCalledTimes(1);
   });
 });
