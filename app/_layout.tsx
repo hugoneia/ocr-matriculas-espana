@@ -23,6 +23,12 @@ import type { EdgeInsets, Metrics, Rect } from "react-native-safe-area-context";
 import { trpc, createTRPCClient } from "@/lib/trpc";
 import { initManusRuntime, subscribeSafeAreaInsets } from "@/lib/_core/manus-runtime";
 import { getImportedPlates, importPlatesCSV } from "@/utils/import-plates-csv";
+import {
+  clearPendingSharedCsv,
+  enqueueSharedCsv,
+  loadPendingSharedCsv,
+  type PendingSharedCsv,
+} from "@/lib/share-csv-queue";
 import { AppDialogProvider, useAppDialog } from "@/hooks/use-app-dialog";
 import { AppDialogOverlay } from "@/components/app-dialog-overlay";
 
@@ -34,12 +40,32 @@ export const unstable_settings = {
 };
 
 function RootLayoutContent() {
-  const { isReady, hasShareIntent, shareIntent, resetShareIntent } = useShareIntentContext();
+  const { isReady, hasShareIntent, shareIntent, error: shareIntentError, resetShareIntent } = useShareIntentContext();
   const { dialog, showDialog, closeDialog } = useAppDialog();
-  const processedListShareRef = useRef<string | null>(null);
+  const [pendingCsv, setPendingCsv] = useState<PendingSharedCsv | null>(null);
+  const queuedShareRef = useRef<string | null>(null);
+  const shownShareRef = useRef<string | null>(null);
+
+  // El Intent se materializa en almacenamiento temporal inmediatamente.
+  // Este efecto no espera a navegación ni a ningún otro estado: copia el
+  // CSV a caché propia, guarda {uri, name} en AsyncStorage y limpia el
+  // Intent. El diálogo se muestra en un efecto aparte, solo con la app
+  // lista. Patrón de lib/parking-ok-share-queue.ts de
+  // license-plate-detector, adaptado a OCR.
   useEffect(() => {
+    console.log("[OCR][CSV-DIAG] intent:", {
+      isReady,
+      hasShareIntent,
+      files: shareIntent.files?.map((file) => ({
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        path: file.path,
+      })) ?? null,
+      error: shareIntentError ?? null,
+    });
+
     if (!hasShareIntent) {
-      processedListShareRef.current = null;
+      queuedShareRef.current = null;
       return;
     }
 
@@ -50,14 +76,67 @@ function RootLayoutContent() {
       file.mimeType?.toLowerCase().includes("csv")
     );
 
-    if (!sharedFile) {
+    if (!sharedFile?.path) {
+      console.log("[OCR][CSV-DIAG] intent sin archivo CSV; se limpia");
       resetShareIntent();
       return;
     }
 
-    const key = `${sharedFile.path}:${sharedFile.fileName}`;
-    if (processedListShareRef.current === key) return;
-    processedListShareRef.current = key;
+    const key = `${sharedFile.path}:${sharedFile.fileName ?? ""}`;
+    if (queuedShareRef.current === key) return;
+    queuedShareRef.current = key;
+
+    void (async () => {
+      try {
+        console.log("[OCR][CSV-DIAG] copiando CSV compartido a caché propia:", sharedFile.fileName);
+        const pending = await enqueueSharedCsv({
+          uri: sharedFile.path,
+          name: sharedFile.fileName,
+        });
+        console.log("[OCR][CSV-DIAG] CSV en cola:", pending.uri);
+        resetShareIntent();
+        setPendingCsv(pending);
+      } catch (error) {
+        queuedShareRef.current = null;
+        resetShareIntent();
+        console.error("[OCR][CSV-DIAG] no se pudo preparar el CSV compartido:", error);
+        showDialog({
+          title: "Error",
+          message: "No se pudo recibir el archivo CSV compartido.",
+          type: "error",
+        });
+      }
+    })();
+  }, [
+    isReady,
+    hasShareIntent,
+    shareIntent.files,
+    shareIntentError,
+    resetShareIntent,
+    showDialog,
+  ]);
+
+  // Recuperar una cola creada antes de un cierre o de un arranque en frío:
+  // si la app se cerró tras encolar el CSV, el diálogo aparece al volver.
+  useEffect(() => {
+    void loadPendingSharedCsv().then((pending) => {
+      console.log(
+        "[OCR][CSV-DIAG] cola pendiente al montar:",
+        pending ? `${pending.name} (${pending.uri})` : "vacía",
+      );
+      setPendingCsv(pending);
+    }).catch((error) => {
+      console.error("[OCR][CSV-DIAG] no se pudo recuperar la cola pendiente:", error);
+    });
+  }, []);
+
+  // El diálogo solo se muestra con la app lista y con un CSV pendiente.
+  useEffect(() => {
+    if (!pendingCsv || !isReady) return;
+    if (shownShareRef.current === pendingCsv.uri) return;
+    shownShareRef.current = pendingCsv.uri;
+
+    console.log("[OCR][CSV-DIAG] mostrando diálogo de CSV recibido:", pendingCsv.name);
 
     void (async () => {
       try {
@@ -74,15 +153,20 @@ function RootLayoutContent() {
             {
               text: "Cancelar",
               style: "cancel",
-              onPress: () => resetShareIntent(),
+              onPress: () => {
+                void clearPendingSharedCsv();
+                setPendingCsv(null);
+                shownShareRef.current = null;
+                resetShareIntent();
+              },
             },
             {
               text: hasExistingPlates ? "Reemplazar" : "Importar",
               onPress: async () => {
                 try {
                   const result = await importPlatesCSV({
-                    uri: sharedFile.path,
-                    name: sharedFile.fileName || "archivo.csv",
+                    uri: pendingCsv.uri,
+                    name: pendingCsv.name,
                   });
 
                   if (result) {
@@ -109,6 +193,9 @@ function RootLayoutContent() {
                     type: "error",
                   });
                 } finally {
+                  await clearPendingSharedCsv();
+                  setPendingCsv(null);
+                  shownShareRef.current = null;
                   resetShareIntent();
                 }
               },
@@ -123,16 +210,14 @@ function RootLayoutContent() {
           message: "No se pudo comprobar la lista de matrículas.",
           type: "error",
         });
+        await clearPendingSharedCsv();
+        setPendingCsv(null);
+        shownShareRef.current = null;
         resetShareIntent();
       }
     })();
-  }, [
-    isReady,
-    hasShareIntent,
-    shareIntent.files,
-    resetShareIntent,
-    showDialog,
-  ]);
+  }, [pendingCsv, isReady, showDialog, resetShareIntent]);
+
   const initialInsets = initialWindowMetrics?.insets ?? DEFAULT_WEB_INSETS;
   const initialFrame = initialWindowMetrics?.frame ?? DEFAULT_WEB_FRAME;
 
