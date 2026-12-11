@@ -202,6 +202,53 @@ function applyNullableTargetFilePatch(source) {
   return source.replace(oldBlock, newBlock);
 }
 
+const NO_TASK_FALLBACK_MARKER = "OCR_NO_TASK_FALLBACK_PROCESS_IN_PLACE";
+
+// Líneas Kotlin para el caso sin tarea original: se registra el caso y el
+// intent se procesa en la actividad actual, sin relanzar. No hay `return`:
+// al salir del `if`, handleShareIntent sigue con su flujo normal en la
+// actividad actual. El relanzamiento con FLAG_ACTIVITY_NEW_TASK creaba una
+// actividad nueva y la carrera OnCreate(B) antes que OnDestroy(A) dejaba
+// instance = null, con lo que el intent moría en una NPE silenciosa de
+// notifyShareIntent (instance!!). Portado de LPD (c1cf426).
+function buildNoTaskFallbackLines(indent) {
+  return [
+    indent +
+      'Log.w("OCRShareIntent", "No se encontró tarea original; se procesa el intent en la actividad actual sin relanzar")',
+    indent + "// " + NO_TASK_FALLBACK_MARKER + ": sin return a propósito.",
+    indent + "// Al salir de este if, handleShareIntent sigue con su flujo normal",
+    indent + "// en la actividad actual, en vez de relanzar con FLAG_ACTIVITY_NEW_TASK.",
+  ];
+}
+
+function applyNoTaskFallbackPatch(source) {
+  if (source.includes(NO_TASK_FALLBACK_MARKER)) {
+    if (source.includes("activity.startActivity(newIntent)")) {
+      throw new Error(
+        "El relanzamiento de respaldo sigue presente tras el parche de proceso en sitio."
+      );
+    }
+    return source;
+  }
+
+  const oldFallbackPattern =
+    /^([ \t]*)Log\.w\("OCRShareIntent", "No se encontró tarea original; se conserva el relanzamiento de respaldo"\)\n\1val newIntent = Intent\(intent\)\.apply \{\n\1    addFlags\(Intent\.FLAG_ACTIVITY_NEW_TASK\)\n\1\}\n\1activity\.startActivity\(newIntent\)\n\1activity\.finish\(\)\n\1return$/m;
+
+  const matches = source.match(
+    new RegExp(oldFallbackPattern.source, "gm")
+  );
+  if (!matches || matches.length !== 1) {
+    throw new Error(
+      "No se reconoce exactamente un relanzamiento de respaldo; encontrados: " +
+        (matches ? matches.length : 0)
+    );
+  }
+
+  return source.replace(oldFallbackPattern, (match, indent) =>
+    buildNoTaskFallbackLines(indent).join("\n")
+  );
+}
+
 function countText(source, value) {
   if (typeof source !== "string" || typeof value !== "string") {
     throw new Error("countText requiere dos cadenas de texto.");
@@ -305,13 +352,7 @@ function applyPatch(source) {
       indent + '            Log.e("OCRShareIntent", "No se pudo reenviar el Intent a la tarea original", error)',
       indent + "        }",
       indent + "    }",
-      indent + '    Log.w("OCRShareIntent", "No se encontró tarea original; se conserva el relanzamiento de respaldo")',
-      indent + "    val newIntent = Intent(intent).apply {",
-      indent + "        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)",
-      indent + "    }",
-      indent + "    activity.startActivity(newIntent)",
-      indent + "    activity.finish()",
-      indent + "    return",
+      ...buildNoTaskFallbackLines(indent + "    "),
       indent + "}"
     ].join("\n");
   }
@@ -359,6 +400,13 @@ function applyPatch(source) {
       result.includes("android.content.ComponentName(activity.packageName, activity.javaClass.name)");
     if (result.includes(forwardMarker)) {
       if (!forwardIsValid()) throw new Error("El reenvío nativo a la tarea original está incompleto.");
+      result = applyNoTaskFallbackPatch(result);
+      if (
+        !result.includes(NO_TASK_FALLBACK_MARKER) ||
+        result.includes("activity.startActivity(newIntent)")
+      ) {
+        throw new Error("El fallback sin tarea original sigue relanzando.");
+      }
       return result;
     }
     result = replaceKotlinIfBlock(
@@ -368,6 +416,12 @@ function applyPatch(source) {
       "reenvío en caliente"
     );
     if (!result.includes(forwardMarker) || !forwardIsValid()) throw new Error("Falló la validación del reenvío a la tarea original.");
+    if (
+      !result.includes(NO_TASK_FALLBACK_MARKER) ||
+      result.includes("activity.startActivity(newIntent)")
+    ) {
+      throw new Error("El fallback sin tarea original sigue relanzando.");
+    }
     return result;
   }
   const signaturePattern =
@@ -433,7 +487,8 @@ function applyPatch(source) {
     result.includes("handleShareIntent(it, fromNewIntent = true)") &&
     result.includes("OnNewIntent recibido") &&
     result.includes("handleShareIntent(ExpoShareIntentSingleton.intent!!);") &&
-    result.includes("activity.startActivity(newIntent)") &&
+    result.includes(NO_TASK_FALLBACK_MARKER) &&
+    !result.includes("activity.startActivity(newIntent)") &&
     result.includes("activity.finish()") &&
     result.includes("OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK") &&
     result.includes("existingTask.startActivity(activity, forwardedIntent, null)") &&
