@@ -53,6 +53,19 @@ const ZOOM_LABELS = ['1x', '1.5x', '2x', '4x'];
 
 const getMatchedPlatesFile = () => new File(Paths.document, MATCHED_PLATES_FILE_NAME);
 
+// Fase 2 (A8/B2): borrado best-effort de archivos temporales (foto de la
+// cámara, captura de view-shot, copia de evidencia en caché). Nunca debe
+// romper el flujo si el archivo ya no existe: se ignora el error.
+const deleteTempFile = async (uri: string | null | undefined) => {
+  if (!uri) return;
+  try {
+    const file = new File(uri);
+    if ((await file.info()).exists) await file.delete();
+  } catch (error) {
+    console.warn('No se pudo borrar el archivo temporal:', error);
+  }
+};
+
 type ScanMode = 'manual' | 'video';
 type ManualGpsCoordinate = {
   latitude: number;
@@ -679,17 +692,12 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
 );
 };
 
-  const saveMatchedPlateWithLocation = async (plate: string, location: Location.LocationObject | null) => {
+  const saveMatchedPlateWithLocation = async (plate: string, location: Location.LocationObject) => {
     const matchedFile = getMatchedPlatesFile();
     const now = new Date();
     const date = now.toLocaleDateString('es-ES');
     const time = now.toLocaleTimeString('es-ES', { hour12: false });
-    // A2: una detección confirmada en registro nunca se pierde por falta
-    // de GPS: sin posición válida se guarda la fila con coordenadas vacías.
-    if (!location) {
-      console.warn('[OCR][GPS] Detección en registro sin GPS válido: se guarda sin coordenadas.', plate);
-    }
-    const coordinates = location ? `${location.coords.latitude},${location.coords.longitude}` : '';
+    const coordinates = `${location.coords.latitude},${location.coords.longitude}`;
     const entry = `${plate},${date},${time},"${coordinates}",OK\n`;
 
     let currentContent = '';
@@ -747,6 +755,14 @@ await AsyncStorage.setItem(ALL_DETECTIONS_STORAGE_KEY, JSON.stringify(nextEntrie
     if (!automatic) ensureDetectionVolumeBoosted();
 
     isProcessingRef.current = true;
+    // Foto temporal de la cámara (A8/B2): se borra siempre al terminar
+    // este procesado, una vez hecho el OCR. Si la detección necesita
+    // evidencia, antes se copia a caché y la evidencia usa la copia; el
+    // original se borra igual. Si la copia falla, la evidencia usa el
+    // original y es el efecto de evidencia quien lo borra al guardar.
+    let tempPhotoUri: string | null = null;
+    let evidencePhotoUri: string | null = null;
+    let evidenceNeedsOriginal = false;
     try {
       const photo = await cameraRef.current.takePictureAsync({
         quality: 0.85,
@@ -763,6 +779,8 @@ if (!photo.uri) {
         }
 return;
 }
+
+      tempPhotoUri = photo.uri;
 
       // Cada foto: sonido de escaneo por su canal propio (precargado,
       // sin throttle de detección y sin bloquear el OCR). Fire-and-forget,
@@ -832,12 +850,31 @@ return;
 
       const location = await getRegistrationLocation();
 
-      if (!bypassRegistrationsRef.current) {
+      if (location && !bypassRegistrationsRef.current) {
         await saveMatchedPlateWithLocation(detectedPlate, location);
       }
 
+      // Copia de la foto para la evidencia antes de borrar el original:
+      // la evidencia se captura de forma asíncrona después del OCR, así
+      // que necesita su propia copia en caché. Si la copia falla, la
+      // evidencia usa el original y el efecto de evidencia lo borra.
+      if (saveDetectionImageRef.current && Platform.OS !== 'web') {
+        try {
+          const evidenceSrc = new File(
+            Paths.cache,
+            `evidence-src-${detectedPlate}-${Date.now()}.jpg`,
+          );
+          new File(photo.uri).copy(evidenceSrc);
+          evidencePhotoUri = evidenceSrc.uri;
+        } catch (error) {
+          console.warn('No se pudo copiar la foto para la evidencia; se usa el original:', error);
+          evidencePhotoUri = null;
+          evidenceNeedsOriginal = true;
+        }
+      }
+
       void scheduleDetectionEvidence(
-        photo.uri,
+        evidencePhotoUri ?? photo.uri,
         photo.width,
         photo.height,
         standardMessage,
@@ -857,6 +894,10 @@ console.error('Error during scan:', error);
       // segundo plano, sin esperar al audio). En vídeo el volumen se
       // mantiene subido hasta salir de ese modo.
       if (!automatic) scheduleDetectionVolumeRestore();
+      // Borrar la foto temporal de la cámara tras el OCR. La evidencia,
+      // si la hay, ya tiene su copia en caché; si la copia falló, el
+      // original lo borra el efecto de evidencia al guardar.
+      if (tempPhotoUri && !evidenceNeedsOriginal) void deleteTempFile(tempPhotoUri);
     }
   };
 
@@ -873,10 +914,14 @@ console.error('Error during scan:', error);
       secondFrame = requestAnimationFrame(async () => {
         await new Promise((resolve) => setTimeout(resolve, 250));
 
+        // Temporales de la evidencia: se borran en el finally, tanto si
+        // el guardado en galería va bien como si falla.
+        let capturedUri: string | null = null;
+        let evidenceFile: File | null = null;
         try {
           if (!evidenceViewRef.current) return;
 
-          const capturedUri = await captureRef(evidenceViewRef.current, {
+          capturedUri = await captureRef(evidenceViewRef.current, {
             format: 'jpg',
             quality: 0.50,
             result: 'tmpfile',
@@ -886,13 +931,20 @@ console.error('Error during scan:', error);
             throw new Error('No se pudo determinar el nombre de la evidencia.');
           }
 
-          const evidenceFile = new File(Paths.cache, detectionEvidence.fileName);
+          evidenceFile = new File(Paths.cache, detectionEvidence.fileName);
           new File(capturedUri).copy(evidenceFile);
 
           await MediaLibrary.createAssetAsync(evidenceFile.uri);
         } catch (error) {
           console.error('Error guardando evidencia de detección:', error);
         } finally {
+          // La evidencia ya está en la galería (o falló): borrar la
+          // captura de view-shot, la copia en caché y la foto de origen
+          // (copia de evidencia o, si la copia falló, el original de la
+          // cámara). createAssetAsync ya copió el archivo a la galería.
+          await deleteTempFile(capturedUri);
+          await deleteTempFile(evidenceFile?.uri);
+          await deleteTempFile(detectionEvidence.photoUri);
           setDetectionEvidence(null);
           setEvidenceImageLoaded(false);
           evidenceCaptureInProgressRef.current = false;
