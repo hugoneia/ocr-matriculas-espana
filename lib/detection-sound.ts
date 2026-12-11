@@ -60,6 +60,32 @@ let lastPlayAt = 0;
 let activeSound: Audio.Sound | null = null;
 let activeKind: DetectionSoundKind | null = null;
 
+// A14: sonido "en creación": createAsync en vuelo sin activeSound aún.
+// pendingKind marca su tipo para que la prioridad (alert/error sobre
+// nodetect) se aplique también ahí; pendingGeneration cancela una
+// creación en vuelo cuando la interrumpe otro sonido.
+let pendingKind: DetectionSoundKind | null = null;
+let pendingGeneration = 0;
+
+// A14: descarga centralizada con guarda: un mismo Sound nunca se descarga
+// dos veces (stopActiveSound, didJustFinish y la cancelación de una
+// creación en vuelo podían coincidir sobre el mismo sonido).
+const unloadedSounds = new WeakSet<Audio.Sound>();
+const unloadSoundOnce = async (sound: Audio.Sound) => {
+  if (unloadedSounds.has(sound)) return;
+  unloadedSounds.add(sound);
+  try {
+    await sound.stopAsync();
+  } catch {
+    /* ya parado */
+  }
+  try {
+    await sound.unloadAsync();
+  } catch {
+    /* ya descargado */
+  }
+};
+
 // Canal de escaneo: un único Sound precargado y reutilizado. Separado del
 // canal de detección para que ni el throttle ni un sonido en curso lo
 // bloqueen, y para que un scan nunca pueda impedir alert/nodetect/error.
@@ -207,16 +233,7 @@ const stopActiveSound = async () => {
   activeSound = null;
   activeKind = null;
   if (!sound) return;
-  try {
-    await sound.stopAsync();
-  } catch {
-    /* ya parado */
-  }
-  try {
-    await sound.unloadAsync();
-  } catch {
-    /* ya descargado */
-  }
+  await unloadSoundOnce(sound);
 };
 
 /** Reproduce alert/nodetect/error sin bloquear al llamador. Un alert o un error interrumpe un nodetect en curso; el resto de sonidos simultáneos se descarta. Cortar el scan en curso tiene prioridad sobre sonar: el aviso no espera. */
@@ -225,9 +242,18 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
   stopScanSound(); // si suena el scan, cortarlo: el sonido de detección manda
   ensureDetectionVolumeBoosted(); // por si el sonido llega sin pasar por la ventana de subida
   const now = Date.now();
-  if (activeSound) {
-    if ((kind === 'alert' || kind === 'error') && activeKind === 'nodetect') {
-      void stopActiveSound();
+  // A14: la prioridad se aplica también a una creación en vuelo
+  // (pendingKind), no solo a un sonido ya activo.
+  const inFlightKind = activeKind ?? pendingKind;
+  if (activeSound || pendingKind) {
+    if ((kind === 'alert' || kind === 'error') && inFlightKind === 'nodetect') {
+      // Interrumpir también la creación en vuelo: su sonido se descarga
+      // al resolver, sin llegar a sonar ni a asignarse como activo.
+      if (activeSound) void stopActiveSound();
+      if (pendingKind) {
+        pendingGeneration++;
+        pendingKind = null;
+      }
     } else {
       return; // throttle: no apilar sonidos en vídeo (foto cada 0,5-1 s)
     }
@@ -235,10 +261,21 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
     return;
   }
   lastPlayAt = now;
+  const generation = pendingGeneration;
+  pendingKind = kind;
   void (async () => {
+    let createdSound: Audio.Sound | null = null;
     try {
       const source = kind === 'alert' ? ALERT_SOUND : kind === 'error' ? ERROR_SOUND : NODETECT_SOUND;
       const { sound } = await Audio.Sound.createAsync(source);
+      createdSound = sound;
+      if (generation !== pendingGeneration) {
+        // Cancelado mientras se creaba (lo interrumpió otro sonido):
+        // descargar el huérfano sin asignarlo ni reproducirlo.
+        await unloadSoundOnce(sound);
+        return;
+      }
+      pendingKind = null;
       activeSound = sound;
       activeKind = kind;
       sound.setOnPlaybackStatusUpdate((status) => {
@@ -248,11 +285,7 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
               activeSound = null;
               activeKind = null;
             }
-            try {
-              await sound.unloadAsync();
-            } catch {
-              /* ya descargado */
-            }
+            await unloadSoundOnce(sound);
           })();
         }
       });
@@ -272,8 +305,13 @@ export const playDetectionSound = (kind: DetectionSoundKind) => {
       }
     } catch (error) {
       console.error('Error reproduciendo sonido de detección:', error);
-      activeSound = null;
-      activeKind = null;
+      // A14: solo limpiar lo propio de este intento: otro sonido puede
+      // haberse activado mientras este fallaba.
+      if (generation === pendingGeneration && pendingKind === kind) pendingKind = null;
+      if (createdSound && activeSound === createdSound) {
+        activeSound = null;
+        activeKind = null;
+      }
     }
   })();
 };
