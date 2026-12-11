@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
-import { ActivityIndicator, DeviceEventEmitter, FlatList, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, DeviceEventEmitter, KeyboardAvoidingView, Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import { File, Paths } from 'expo-file-system';
@@ -10,6 +10,8 @@ import { useFocusEffect } from 'expo-router';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { AppDialogOverlay } from '@/components/app-dialog-overlay';
+import { useColors } from '@/hooks/use-colors';
+import type { ThemeColorPalette } from '@/constants/theme';
 import { useAppDialog } from '@/hooks/use-app-dialog';
 import {
   appendHomeColumnToCsv,
@@ -132,6 +134,9 @@ function parseSpanishDateTimeToTimestamp(date: string, time: string): number | n
 
 export default function RegistrosScreen() {
   const { dialog, showDialog, closeDialog } = useAppDialog();
+  // D2: colores del tema (claro/oscuro) en vez de blancos fijos.
+  const colors = useColors();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [importedPlates, setImportedPlates] = useState<Record<string, ImportedPlateData>>({});
   const [scannedPlates, setScannedPlates] = useState<ScannedPlate[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -1263,15 +1268,14 @@ export default function RegistrosScreen() {
           </View>
           <Text style={styles.helpText}>Se muestran las detecciones de matrículas importadas y los registros manuales marcados con *.</Text>
           {scannedPlates.length > 0 ? (
-            <FlatList
-              data={scannedPlates}
-              keyExtractor={(item, index) => `${item.plate}-${item.date}-${item.time}-${index}`}
-              scrollEnabled={false}
-              renderItem={({ item }) => (
-                <View style={styles.plateItem}>
+            scannedPlates.map((item) => {
+              // D8: rojo solo si la matrícula está en el registro importado.
+              const inRegistry = item.plate.trim().toUpperCase() in importedPlates;
+              return (
+                <View key={item.recordId} style={styles.plateItem}>
                   <View>
                     <TouchableOpacity onPress={() => void openPlateLocation(item)}>
-                      <Text style={styles.plateText}>{item.manual ? '* ' : ''}{item.plate}</Text>
+                      <Text style={[styles.plateText, inRegistry && styles.plateTextInRegistry]}>{item.manual ? '* ' : ''}{item.plate}</Text>
                     </TouchableOpacity>
                     <Text style={styles.plateSubText}>{item.date} {item.time}</Text>
                   </View>
@@ -1302,8 +1306,8 @@ export default function RegistrosScreen() {
                     </TouchableOpacity>
                   </View>
                 </View>
-              )}
-            />
+              );
+            })
           ) : <Text style={styles.emptyText}>No hay coincidencias registradas aún.</Text>}
         </View>
       </ScrollView>
@@ -1416,45 +1420,46 @@ export default function RegistrosScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   content: { paddingBottom: 40 },
-  section: { marginBottom: 24, backgroundColor: '#fff', padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  section: { marginBottom: 24, backgroundColor: colors.surface, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 },
   historyActions: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 },
   buttonAddManual: { width: 42, height: 42, borderRadius: 8, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' },
-  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: '#11181C', marginBottom: 12 },
+  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: colors.foreground, marginBottom: 12 },
   sectionTitleInHeader: { flex: 1, flexShrink: 1, marginBottom: 0 },
   button: { backgroundColor: '#007AFF', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center', marginBottom: 12 },
-  buttonDanger: { backgroundColor: '#FF3B30' },
+  buttonDanger: { backgroundColor: colors.error },
   buttonText: { color: 'white', fontSize: 16, fontWeight: '600' },
-  buttonSmall: { height: 42, flexShrink: 0, backgroundColor: '#FF3B30', paddingHorizontal: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+  buttonSmall: { height: 42, flexShrink: 0, backgroundColor: colors.error, paddingHorizontal: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
   buttonExport: { height: 42, flexShrink: 0, backgroundColor: '#007AFF', paddingHorizontal: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
-  buttonImport: { height: 42, flexShrink: 0, backgroundColor: '#34C759', paddingHorizontal: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+  buttonImport: { height: 42, flexShrink: 0, backgroundColor: colors.success, paddingHorizontal: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
   buttonSmallText: { color: 'white', fontSize: 12, fontWeight: '600' },
-  helpText: { color: '#687076', fontSize: 13, lineHeight: 18, marginBottom: 12 },
-  statusText: { fontSize: 14, color: '#22C55E', marginBottom: 12, fontWeight: '500' },
-  plateItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#F5F5F5', paddingVertical: 12, paddingHorizontal: 12, borderRadius: 8, marginBottom: 8 },
+  helpText: { color: colors.muted, fontSize: 13, lineHeight: 18, marginBottom: 12 },
+  statusText: { fontSize: 14, color: colors.success, marginBottom: 12, fontWeight: '500' },
+  plateItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: colors.background, paddingVertical: 12, paddingHorizontal: 12, borderRadius: 8, marginBottom: 8 },
   plateActions: { flexDirection: 'row', alignItems: 'center', gap: 14 },
   homeButton: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
   deleteButton: { width: 30, height: 38, alignItems: 'center', justifyContent: 'center' },
-  plateText: { fontSize: 16, fontWeight: 'bold', color: '#FF3B30' },
-  plateSubText: { fontSize: 12, color: '#687076', marginTop: 2 },
-  emptyText: { fontSize: 14, color: '#687076', fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
+  plateText: { fontSize: 16, fontWeight: 'bold', color: colors.foreground },
+  plateTextInRegistry: { color: colors.error },
+  plateSubText: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  emptyText: { fontSize: 14, color: colors.muted, fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', paddingHorizontal: 20 },
   modalScrollContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: 24 },
-  modalContent: { backgroundColor: 'white', borderRadius: 12, padding: 20, width: '100%', maxWidth: 400, alignSelf: 'center' },
-  modalTitleText: { fontSize: 18, fontWeight: 'bold', marginBottom: 16, textAlign: 'center', color: '#11181C' },
-  inputLabel: { fontSize: 14, fontWeight: '600', color: '#374151', marginBottom: 6 },
-  textInput: { borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: '#F9FAFB', color: '#007AFF' },
-  textInputValid: { borderColor: '#34C759' },
-  textInputInvalid: { borderColor: '#FF3B30' },
-  textInputInRegistry: { borderColor: '#FF9500' },
-  validationErrorText: { color: '#FF3B30', fontSize: 13, marginTop: -10, marginBottom: 12 },
-  validationWarningText: { color: '#FF9500', fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 12 },
-  modalHelpText: { color: '#687076', fontSize: 12, marginTop: -10, marginBottom: 12 },
+  modalContent: { backgroundColor: colors.background, borderRadius: 12, padding: 20, width: '100%', maxWidth: 400, alignSelf: 'center' },
+  modalTitleText: { fontSize: 18, fontWeight: 'bold', marginBottom: 16, textAlign: 'center', color: colors.foreground },
+  inputLabel: { fontSize: 14, fontWeight: '600', color: colors.foreground, marginBottom: 6 },
+  textInput: { borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 10, fontSize: 15, marginBottom: 16, backgroundColor: colors.background, color: '#007AFF' },
+  textInputValid: { borderColor: colors.success },
+  textInputInvalid: { borderColor: colors.error },
+  textInputInRegistry: { borderColor: colors.warning },
+  validationErrorText: { color: colors.error, fontSize: 13, marginTop: -10, marginBottom: 12 },
+  validationWarningText: { color: colors.warning, fontSize: 13, fontWeight: '600', marginTop: -8, marginBottom: 12 },
+  modalHelpText: { color: colors.muted, fontSize: 12, marginTop: -10, marginBottom: 12 },
   modalButtonsRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
   modalButton: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center', marginHorizontal: 6 },
-  modalButtonCancel: { backgroundColor: '#687076' },
+  modalButtonCancel: { backgroundColor: colors.muted },
   modalButtonSave: { backgroundColor: '#007AFF' },
   modalButtonText: { color: 'white', fontSize: 16, fontWeight: '600' },
 });
