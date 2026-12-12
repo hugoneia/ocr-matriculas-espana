@@ -24,12 +24,19 @@ import { trpc, createTRPCClient } from "@/lib/trpc";
 import { initManusRuntime, subscribeSafeAreaInsets } from "@/lib/_core/manus-runtime";
 import { getImportedPlates, importPlatesCSV } from "@/utils/import-plates-csv";
 import {
-  clearPendingSharedCsv,
-  enqueueSharedCsv,
-  loadPendingSharedCsv,
+  claimSharedCsv,
+  finishClaimedSharedCsv,
+  offerSharedCsv,
+  recoverPendingSharedCsv,
+  resolveSharedCsv,
+  sharedCsvFileExists,
   type PendingSharedCsv,
 } from "@/lib/share-csv-queue";
-import { AppDialogProvider, useAppDialog } from "@/hooks/use-app-dialog";
+import {
+  AppDialogProvider,
+  useAppDialog,
+  type AppDialogConfig,
+} from "@/hooks/use-app-dialog";
 import { AppDialogOverlay } from "@/components/app-dialog-overlay";
 
 const DEFAULT_WEB_INSETS: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -41,7 +48,7 @@ export const unstable_settings = {
 
 let rootLayoutInstanceCounter = 0;
 
-function RootLayoutContent() {
+function RootLayoutContent({ instanceId }: { instanceId: number }) {
   const pathname = usePathname();
   const rootNavigationState = useRootNavigationState();
 
@@ -61,28 +68,32 @@ function RootLayoutContent() {
   }, [pathname, rootNavigationState]);
 
   const { isReady, hasShareIntent, shareIntent, error: shareIntentError, resetShareIntent } = useShareIntentContext();
-  const { dialog, showDialog, closeDialog } = useAppDialog();
+  const { dialog, closeDialog } = useAppDialog();
+  // CSV compartido: un hueco (lib/share-csv-queue.ts) y un diálogo
+  // derivado de este estado. Sin claves anti-duplicado en la UI ni
+  // showDialog imperativo para importar: si el hueco está vacío no
+  // hay diálogo, y mostrarlo dos veces es imposible por construcción.
+  // La deduplicación (pendiente/resuelto/busy) vive en la cola, por
+  // huella de contenido sin nombre.
   const [pendingCsv, setPendingCsv] = useState<PendingSharedCsv | null>(null);
-  // Claves ya encoladas con caducidad: en caliente el mismo intent
-  // puede emitirse varias veces y antes la clave se limpiaba en
-  // cuanto hasShareIntent pasaba a false (tras resetShareIntent),
-  // así que la re-emisión volvía a encolar y el diálogo salía
-  // duplicado. La deduplicación de fondo es por contenido en
-  // lib/share-csv-queue.ts.
-  const queuedShareKeysRef = useRef<Map<string, number>>(new Map());
-  const shownShareRef = useRef<string | null>(null);
-  // URIs de pendientes ya resueltos (importado/cancelado): si una
-  // re-emisión resucitada vuelve a poner el mismo pendiente, su
-  // diálogo no se reabre. La defensa de fondo es el tombstone por
-  // contenido en lib/share-csv-queue.ts; esto cubre la misma URI.
-  const resolvedShareUrisRef = useRef<Map<string, number>>(new Map());
-  const markShareResolved = (uri: string) => {
-    const now = Date.now();
-    for (const [seenUri, seenAt] of resolvedShareUrisRef.current) {
-      if (now - seenAt > 300_000) resolvedShareUrisRef.current.delete(seenUri);
-    }
-    resolvedShareUrisRef.current.set(uri, now);
-  };
+  // Datos del diálogo de confirmación para el pendiente actual; el
+  // diálogo solo se deriva cuando corresponden al mismo id.
+  const [sharePrompt, setSharePrompt] = useState<{
+    id: string;
+    hasExistingPlates: boolean;
+  } | null>(null);
+  // Resultado de la importación (+0 nuevas / éxito / error), también
+  // derivado de estado con el id del CSV: un segundo resultado para
+  // el mismo id sustituye, nunca se encola detrás.
+  const [shareResult, setShareResult] = useState<{
+    id: string;
+    title: string;
+    message: string;
+    type: "success" | "warning" | "error";
+  } | null>(null);
+  const shareBusyRef = useRef(false);
+  const shareResultRef = useRef(shareResult);
+  shareResultRef.current = shareResult;
   // Retorno en un atras tras importar por share (espejo de LPD):
   // con singleTask, OCR vive en su propia tarea y atras recorria
   // la pila JS interna sin llegar a la app anterior. Al resolverse
@@ -90,9 +101,7 @@ function RootLayoutContent() {
   // obsoleto); atras en otra ruta navega dentro de la app sin
   // desarmar, y al volver a la ruta armada el siguiente atras mueve
   // la tarea al fondo y revela la app anterior conservando el
-  // estado. Solo se desarma si moveTaskToBack devuelve true: antes
-  // se desarmaba al cambiar de ruta, a los 120 s o antes de llamar,
-  // y si el movimiento fallaba el retorno se perdía.
+  // estado. Solo se desarma si moveTaskToBack devuelve true.
   const shareReturnArmedRef = useRef<{
     pathname: string | null;
     at: number;
@@ -116,7 +125,7 @@ function RootLayoutContent() {
       () => {
         const armed = shareReturnArmedRef.current;
         if (!armed) return false;
-        if (dialogRef.current || pendingCsvRef.current) return false;
+        if (dialogRef.current || pendingCsvRef.current || shareResultRef.current || shareBusyRef.current) return false;
         // Otra ruta: atras navega dentro de la app y el retorno
         // sigue armado para cuando se vuelva a la ruta de llegada.
         if (pathnameRef.current !== armed.pathname) return false;
@@ -142,83 +151,59 @@ function RootLayoutContent() {
     return () => subscription.remove();
   }, []);
 
-  // El Intent se materializa en almacenamiento temporal inmediatamente.
-  // Este efecto no espera a navegación ni a ningún otro estado: copia el
-  // CSV a caché propia, guarda {uri, name} en AsyncStorage y limpia el
-  // Intent. El diálogo se muestra en un efecto aparte, solo con la app
-  // lista. Patrón de lib/parking-ok-share-queue.ts de
-  // license-plate-detector, adaptado a OCR.
+  // Única vía de entrada: el intent se ofrece a la cola, que copia
+  // el CSV a caché propia y decide (offered / duplicate-pending /
+  // already-resolved / busy / missing). Este efecto no espera a
+  // navegación ni a ningún otro estado, y no muestra diálogos: el
+  // diálogo se deriva de pendingCsv más abajo. Una re-emisión en
+  // foreground entra por aquí igual y deduplica contra el hueco y
+  // lastResolved, sin re-presentar nada.
   useEffect(() => {
-    console.log("[OCR][CSV-DIAG] intent:", {
-      isReady,
-      hasShareIntent,
-      files: shareIntent.files?.map((file) => ({
-        fileName: file.fileName,
-        mimeType: file.mimeType,
-        path: file.path,
-      })) ?? null,
-      error: shareIntentError ?? null,
-    });
-
-    if (!hasShareIntent) {
-      return;
-    }
-
-    if (!isReady) return;
+    if (!hasShareIntent || !isReady) return;
 
     const sharedFile = shareIntent.files?.find((file) =>
       file.fileName?.toLowerCase().endsWith(".csv") ||
       file.mimeType?.toLowerCase().includes("csv")
     );
 
-    if (!sharedFile?.path) {
-      console.log("[OCR][CSV-DIAG] intent sin archivo CSV; se limpia");
-      resetShareIntent();
-      return;
-    }
-
-    const key = `${sharedFile.path}:${sharedFile.fileName ?? ""}`;
-    const now = Date.now();
-    for (const [seenKey, seenAt] of queuedShareKeysRef.current) {
-      if (now - seenAt > 30_000) queuedShareKeysRef.current.delete(seenKey);
-    }
     // Limpiar el intent ya, antes de cualquier await, para cerrar la
-    // ventana en la que un refresh de AppState lo re-emitía.
+    // ventana en la que un refresh de AppState lo re-emitía. El
+    // plugin además consume el intent nativo tras emitirlo.
     resetShareIntent();
-    if (queuedShareKeysRef.current.has(key)) {
-      console.log("[OCR][CSV-DIAG] emisión repetida del intent ignorada");
+
+    if (!sharedFile?.path) {
+      console.log(
+        `[OCR][SHARE] id=- inst=${instanceId} src=intent decision=no-csv`
+      );
       return;
     }
-    queuedShareKeysRef.current.set(key, now);
 
     void (async () => {
       try {
-        console.log("[OCR][CSV-DIAG] copiando CSV compartido a caché propia:", sharedFile.fileName);
-        const { pending, alreadyResolved } = await enqueueSharedCsv({
-          uri: sharedFile.path,
-          name: sharedFile.fileName,
-        });
-        if (alreadyResolved || !pending) {
-          // Re-emisión resucitada de un CSV ya importado/cancelado
-          // (tombstone en la cola): sin diálogo y sin rearmar el
-          // retorno, que ya quedó armado al resolverse.
-          console.log(
-            "[OCR][CSV-DIAG] CSV ya resuelto; no se muestra diálogo"
-          );
-          return;
-        }
-        console.log("[OCR][CSV-DIAG] CSV en cola:", pending.uri);
-        setPendingCsv((current) =>
-          current && current.uri === pending.uri ? current : pending
+        const result = await offerSharedCsv(
+          { uri: sharedFile.path, name: sharedFile.fileName },
+          { src: "intent", inst: instanceId }
         );
+        if (
+          (result.decision === "offered" ||
+            result.decision === "duplicate-pending") &&
+          result.pending
+        ) {
+          const offered = result.pending;
+          // Mismo id ya en pantalla: se conserva el estado actual
+          // para no re-derivar el diálogo ni recargar el prompt.
+          setPendingCsv((current) =>
+            current?.id === offered.id ? current : offered
+          );
+        }
+        // already-resolved / busy / missing: silencio. Sin diálogo
+        // de error y sin tocar el pendiente que ya hubiera en
+        // pantalla (busy) ni rearmar el retorno.
       } catch (error) {
-        queuedShareKeysRef.current.delete(key);
-        console.error("[OCR][CSV-DIAG] no se pudo preparar el CSV compartido:", error);
-        showDialog({
-          title: "Error",
-          message: "No se pudo recibir el archivo CSV compartido.",
-          type: "error",
-        });
+        console.error(
+          `[OCR][SHARE] id=- inst=${instanceId} src=intent decision=error`,
+          error
+        );
       }
     })();
   }, [
@@ -227,60 +212,179 @@ function RootLayoutContent() {
     shareIntent.files,
     shareIntentError,
     resetShareIntent,
-    showDialog,
+    instanceId,
   ]);
 
-  // Recuperar una cola creada antes de un cierre o de un arranque en frío:
-  // si la app se cerró tras encolar el CSV, el diálogo aparece al volver.
+  // Recuperación solo al montar: si la app se cerró tras encolar el
+  // CSV, el diálogo aparece al volver. En foreground no se recupera
+  // ni se re-presenta nada.
   useEffect(() => {
-    void loadPendingSharedCsv().then((pending) => {
-      console.log(
-        "[OCR][CSV-DIAG] cola pendiente al montar:",
-        pending ? `${pending.name} (${pending.uri})` : "vacía",
-      );
-      // No sobrescribir un CSV ya en curso: el efecto del intent puede
-      // haber encolado uno nuevo mientras se leía la cola (arranque en
-      // frío); un setPendingCsv(null) borraría el diálogo pendiente.
-      if (queuedShareKeysRef.current.size > 0 || shownShareRef.current != null) {
-        console.log("[OCR][CSV-DIAG] cola al montar ignorada: ya hay un CSV en curso");
-        return;
-      }
-      setPendingCsv((prev) => pending ?? prev);
-    }).catch((error) => {
-      console.error("[OCR][CSV-DIAG] no se pudo recuperar la cola pendiente:", error);
-    });
+    void recoverPendingSharedCsv({ src: "mount", inst: instanceId })
+      .then((result) => {
+        if (result.pending) {
+          const recovered = result.pending;
+          setPendingCsv((current) => current ?? recovered);
+        }
+      })
+      .catch((error) => {
+        console.error(
+          `[OCR][SHARE] id=- inst=${instanceId} src=mount decision=error`,
+          error
+        );
+      });
+    // Solo al montar, a propósito.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // El diálogo solo se muestra con la app lista y con un CSV pendiente.
+  // Datos del prompt para el pendiente actual (¿reemplazar o
+  // importar?). Si la comprobación falla, se resuelve el hueco y el
+  // error se muestra como resultado derivado, una sola vez.
   useEffect(() => {
     if (!pendingCsv || !isReady) return;
-    if (resolvedShareUrisRef.current.has(pendingCsv.uri)) {
-      // Mismo pendiente resucitado tras resolverse: no reabrir el
-      // diálogo y limpiar la cola por si volvió a persistirse.
-      console.log(
-        "[OCR][CSV-DIAG] pendiente ya resuelto; diálogo no reabierto:",
-        pendingCsv.name
-      );
-      void clearPendingSharedCsv();
-      setPendingCsv(null);
-      return;
-    }
-    if (shownShareRef.current === pendingCsv.uri) return;
-    shownShareRef.current = pendingCsv.uri;
-
-    console.log("[OCR][CSV-DIAG] mostrando diálogo de CSV recibido:", pendingCsv.name);
-
+    if (sharePrompt?.id === pendingCsv.id) return;
+    const target = pendingCsv;
+    let cancelled = false;
     void (async () => {
       try {
         const currentPlates = await getImportedPlates();
-        const hasExistingPlates = Object.keys(currentPlates).length > 0;
+        if (cancelled) return;
+        setSharePrompt({
+          id: target.id,
+          hasExistingPlates: Object.keys(currentPlates).length > 0,
+        });
+      } catch (error) {
+        if (cancelled) return;
+        console.error(
+          `[OCR][SHARE] id=${target.id.split("-").pop()} inst=${instanceId} src=dialog decision=prompt-error`,
+          error
+        );
+        setPendingCsv((current) =>
+          current?.id === target.id ? null : current
+        );
+        setShareResult({
+          id: target.id,
+          title: "Error",
+          message: "No se pudo comprobar la lista de matrículas.",
+          type: "error",
+        });
+        await resolveSharedCsv(target, { src: "dialog", inst: instanceId });
+        resetShareIntent();
+        armShareReturn();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingCsv, isReady, sharePrompt, instanceId, resetShareIntent]);
 
-        showDialog({
-          // id anti-duplicado: el proveedor descarta un segundo
-          // diálogo con el mismo id visible o en cola.
-          id: `shared-csv:${pendingCsv.contentKey ?? pendingCsv.uri}`,
+  const handleCancelSharedCsv = (target: PendingSharedCsv) => {
+    // Limpiar el espejo ya: el diálogo derivado desaparece al
+    // instante y un doble toque no puede resolver dos veces (la
+    // segunda resolución es already-resolved en la cola).
+    setPendingCsv((current) => (current?.id === target.id ? null : current));
+    setSharePrompt((current) => (current?.id === target.id ? null : current));
+    void (async () => {
+      await resolveSharedCsv(target, { src: "dialog", inst: instanceId });
+      resetShareIntent();
+      armShareReturn();
+    })();
+  };
+
+  const handleImportSharedCsv = async (target: PendingSharedCsv) => {
+    setPendingCsv((current) => (current?.id === target.id ? null : current));
+    setSharePrompt((current) => (current?.id === target.id ? null : current));
+    shareBusyRef.current = true;
+    try {
+      // Reclamar vacía el hueco y registra lastResolved antes de
+      // importar: mostrar e importar son idempotentes aunque el
+      // intent se re-emita o el layout se remonte durante el proceso.
+      const claim = await claimSharedCsv(target, {
+        src: "dialog",
+        inst: instanceId,
+      });
+      if (claim.status !== "claimed") {
+        // missing: el fichero ya no está; silencio, sin diálogo de
+        // error. busy/already-resolved: otra importación manda.
+        if (claim.status === "missing") {
+          resetShareIntent();
+          armShareReturn();
+        }
+        return;
+      }
+      try {
+        const result = await importPlatesCSV({
+          uri: claim.pending.uri,
+          name: claim.pending.name,
+        });
+        if (result) {
+          DeviceEventEmitter.emit("imported-plates-updated");
+          setShareResult(
+            result.newCount === 0
+              ? {
+                  id: target.id,
+                  title: "Aviso",
+                  message: "No se han importado matrículas nuevas.",
+                  type: "warning",
+                }
+              : {
+                  id: target.id,
+                  title: "Éxito",
+                  message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
+                  type: "success",
+                }
+          );
+        }
+      } catch (error) {
+        // Fichero borrado entre el claim y la importación: silencio.
+        if (await sharedCsvFileExists(claim.pending.uri)) {
+          console.error(
+            `[OCR][SHARE] id=${target.id.split("-").pop()} inst=${instanceId} src=dialog decision=import-error`,
+            error
+          );
+          setShareResult({
+            id: target.id,
+            title: "Error",
+            message: "No se pudo importar el archivo CSV.",
+            type: "error",
+          });
+        } else {
+          console.log(
+            `[OCR][SHARE] id=${target.id.split("-").pop()} inst=${instanceId} src=dialog decision=missing`
+          );
+        }
+      } finally {
+        await finishClaimedSharedCsv(claim.pending, {
+          src: "dialog",
+          inst: instanceId,
+        });
+        resetShareIntent();
+        armShareReturn();
+      }
+    } finally {
+      shareBusyRef.current = false;
+    }
+  };
+
+  // Diálogo de importación derivado del estado: existe si y solo si
+  // hay un resultado sin cerrar o un pendiente con prompt listo. Un
+  // diálogo genérico visible tiene prioridad y el de CSV espera
+  // derivado, sin encolarse; al cerrarse el genérico, este aparece.
+  const shareDialog: AppDialogConfig | null = shareResult
+    ? {
+        id: `shared-csv-result:${shareResult.id}`,
+        title: shareResult.title,
+        message: shareResult.message,
+        type: shareResult.type,
+        buttons: [
+          { text: "Aceptar", onPress: () => setShareResult(null) },
+        ],
+        cancelable: false,
+      }
+    : pendingCsv && isReady && sharePrompt?.id === pendingCsv.id
+      ? {
+          id: `shared-csv:${pendingCsv.id}`,
           title: "CSV recibido",
-          message: hasExistingPlates
+          message: sharePrompt.hasExistingPlates
             ? "El archivo contiene una lista de matrículas. Si continúas, sustituirá la lista de cotejo actual. ¿Deseas reemplazarla?"
             : "Se ha recibido una lista de matrículas. ¿Deseas importarla?",
           type: "confirm",
@@ -288,73 +392,16 @@ function RootLayoutContent() {
             {
               text: "Cancelar",
               style: "cancel",
-              onPress: () => {
-                void clearPendingSharedCsv();
-                setPendingCsv(null);
-                markShareResolved(pendingCsv.uri);
-                resetShareIntent();
-                armShareReturn();
-              },
+              onPress: () => handleCancelSharedCsv(pendingCsv),
             },
             {
-              text: hasExistingPlates ? "Reemplazar" : "Importar",
-              onPress: async () => {
-                try {
-                  const result = await importPlatesCSV({
-                    uri: pendingCsv.uri,
-                    name: pendingCsv.name,
-                  });
-
-                  if (result) {
-                    DeviceEventEmitter.emit("imported-plates-updated");
-                    showDialog(
-                      result.newCount === 0
-                        ? {
-                            title: "Aviso",
-                            message: "No se han importado matrículas nuevas.",
-                            type: "warning",
-                          }
-                        : {
-                            title: "Éxito",
-                            message: `Se importaron ${Object.keys(result.newImportedPlates).length} matrículas correctamente (+${result.newCount} nuevas).`,
-                            type: "success",
-                          },
-                    );
-                  }
-                } catch (error) {
-                  console.error("Error importing CSV:", error);
-                  showDialog({
-                    title: "Error",
-                    message: "No se pudo importar el archivo CSV.",
-                    type: "error",
-                  });
-                } finally {
-                  await clearPendingSharedCsv();
-                  setPendingCsv(null);
-                  markShareResolved(pendingCsv.uri);
-                  resetShareIntent();
-                  armShareReturn();
-                }
-              },
+              text: sharePrompt.hasExistingPlates ? "Reemplazar" : "Importar",
+              onPress: () => handleImportSharedCsv(pendingCsv),
             },
           ],
           cancelable: false,
-        });
-      } catch (error) {
-        console.error("Error checking imported plates:", error);
-        showDialog({
-          title: "Error",
-          message: "No se pudo comprobar la lista de matrículas.",
-          type: "error",
-        });
-        await clearPendingSharedCsv();
-        setPendingCsv(null);
-        markShareResolved(pendingCsv.uri);
-        resetShareIntent();
-        armShareReturn();
-      }
-    })();
-  }, [pendingCsv, isReady, showDialog, resetShareIntent]);
+        }
+      : null;
 
   const initialInsets = initialWindowMetrics?.insets ?? DEFAULT_WEB_INSETS;
   const initialFrame = initialWindowMetrics?.frame ?? DEFAULT_WEB_FRAME;
@@ -417,7 +464,19 @@ function RootLayoutContent() {
             <Stack.Screen name="(tabs)" />
             <Stack.Screen name="oauth/callback" />
           </Stack>
-          <AppDialogOverlay dialog={dialog} onClose={closeDialog} />
+          <AppDialogOverlay
+            dialog={dialog ?? shareDialog}
+            onClose={
+              dialog
+                ? closeDialog
+                : () => {
+                    // El overlay llama onClose antes que al botón: en
+                    // el diálogo derivado solo cierra el resultado;
+                    // la confirmación la resuelven sus botones.
+                    if (shareResult) setShareResult(null);
+                  }
+            }
+          />
           <StatusBar style="auto" />
         </QueryClientProvider>
       </trpc.Provider>
@@ -475,7 +534,7 @@ export default function RootLayout() {
   return (
     <ShareIntentProvider options={{ resetOnBackground: false }}>
       <AppDialogProvider>
-        <RootLayoutContent />
+        <RootLayoutContent instanceId={instanceId} />
       </AppDialogProvider>
     </ShareIntentProvider>
   );
