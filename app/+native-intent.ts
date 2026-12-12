@@ -68,7 +68,7 @@ export async function redirectSystemPath({
   // si vuelve el crash de navegación al montar.
   console.log("[OCR][NAV-DIAG] redirectSystemPath entrada", { initial });
   try {
-    const traceResult = (reason: string, result: string) => {
+    const traceResult = (reason: string, result: string | null) => {
       console.log("[OCR][NAV-DIAG] redirectSystemPath resultado", {
         reason,
         // El resultado de un deep-link conocido puede llevar query
@@ -90,20 +90,20 @@ export async function redirectSystemPath({
     if (isShareExtensionUri) {
       // La extensión iOS está deshabilitada (disableIOS), pero se
       // conserva el caso sin navegar, como en LPD.
-      return traceResult("share-extension", "");
+      return traceResult("share-extension", null);
     }
 
     if (isGenericRootUri) {
-      return traceResult("generic-root-uri", "");
+      return traceResult("generic-root-uri", null);
     }
 
     if (knownDeepLinkPath !== null) {
       return traceResult("deep-link", knownDeepLinkPath);
     }
 
-    return traceResult("unknown-url", "");
+    return traceResult("unknown-url", null);
   } catch (error) {
     console.error("[OCR][NAV-DIAG] Error procesando native-intent", error);
-    return "";
+    return null;
   }
 }

@@ -693,6 +693,37 @@ function applyListenerPatch(source) {
   return updated;
 }
 
+// moveTaskToBack para el retorno en un atras tras importar por
+// share: con singleTask, LPD/OCR vive en su propia tarea y atras
+// recorria la pila JS interna (dialogo, detalle, pestanas) sin
+// llegar a la app anterior. JS lo llama solo cuando se llego por
+// share y el dialogo ya se resolvio; la tarea conserva su estado.
+function applyMoveTaskToBackPatch(source) {
+  const marker = "OCR_MOVE_TASK_TO_BACK";
+  if (source.includes(marker)) {
+    if (!source.includes('Function("moveTaskToBack")')) {
+      throw new Error("El parche moveTaskToBack existente esta incompleto.");
+    }
+    return source;
+  }
+  const anchor = `        Function("clearShareIntent") { _: String ->
+            ExpoShareIntentSingleton.intent = null
+        }`;
+  const matches = source.split(anchor).length - 1;
+  if (matches !== 1) {
+    throw new Error(
+      "No se reconoce exactamente un bloque clearShareIntent; encontrados: " + matches
+    );
+  }
+  const addition = anchor + `
+
+        // OCR_MOVE_TASK_TO_BACK
+        Function("moveTaskToBack") {
+            instance?.currentActivity?.moveTaskToBack(true) ?: false
+        }`;
+  return source.replace(anchor, addition);
+}
+
 module.exports = function withSafeShareIntent(config) {
   return withDangerousMod(config, [
     "android",
@@ -732,7 +763,7 @@ module.exports = function withSafeShareIntent(config) {
       const kotlinOriginal = fs.readFileSync(target, "utf8");
       const hookOriginal = fs.readFileSync(hookTarget, "utf8");
 
-      const kotlinUpdated = applyPatch(kotlinOriginal);
+      const kotlinUpdated = applyMoveTaskToBackPatch(applyPatch(kotlinOriginal));
       assertBalancedKotlinBraces(kotlinUpdated);
       const hookUpdated = applyListenerPatch(hookOriginal);
 

@@ -8,6 +8,7 @@ import * as Location from 'expo-location';
 import { File, Paths } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
+import { shareFileSettled } from '@/lib/share-settle';
 
 import { ScreenContainer } from '@/components/screen-container';
 import { AppDialogOverlay } from '@/components/app-dialog-overlay';
@@ -549,7 +550,7 @@ export default function AjustesScreen() {
         return;
       }
 
-      await Sharing.shareAsync(file.uri, {
+      await shareFileSettled(file.uri, {
         mimeType: 'application/json',
         dialogTitle: 'Exportar Alertas',
       });

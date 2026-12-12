@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import { shareFileSettled } from '@/lib/share-settle';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { useFocusEffect } from 'expo-router';
 
@@ -1186,7 +1187,7 @@ export default function RegistrosScreen() {
 
       await exportFile.write(exportContent);
 
-      await Sharing.shareAsync(exportFile.uri, {
+      await shareFileSettled(exportFile.uri, {
         dialogTitle: 'Exportar registros',
         mimeType: 'text/csv',
       });

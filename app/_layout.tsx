@@ -1,8 +1,8 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack, usePathname, useRootNavigationState } from "expo-router";
-import { DeviceEventEmitter } from "react-native";
-import { useShareIntentContext } from "expo-share-intent";
+import { BackHandler, DeviceEventEmitter } from "react-native";
+import { ShareIntentModule, useShareIntentContext } from "expo-share-intent";
 
 import { ShareIntentProvider } from "expo-share-intent";
 import { StatusBar } from "expo-status-bar";
@@ -71,6 +71,60 @@ function RootLayoutContent() {
   // lib/share-csv-queue.ts.
   const queuedShareKeysRef = useRef<Map<string, number>>(new Map());
   const shownShareRef = useRef<string | null>(null);
+  // Retorno en un atras tras importar por share (espejo de LPD):
+  // con singleTask, OCR vive en su propia tarea y atras recorria
+  // la pila JS interna sin llegar a la app anterior. Al resolverse
+  // el CSV se arma; el primer atras en la misma ruta mueve la
+  // tarea al fondo y revela la app anterior conservando el estado.
+  const shareReturnArmedRef = useRef<{
+    pathname: string | null;
+    at: number;
+  } | null>(null);
+  const dialogRef = useRef(dialog);
+  dialogRef.current = dialog;
+  const pendingCsvRef = useRef(pendingCsv);
+  pendingCsvRef.current = pendingCsv;
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
+  const armShareReturn = () => {
+    shareReturnArmedRef.current = {
+      pathname: pathnameRef.current,
+      at: Date.now(),
+    };
+  };
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      () => {
+        const armed = shareReturnArmedRef.current;
+        if (!armed) return false;
+        if (dialogRef.current || pendingCsvRef.current) return false;
+        if (
+          pathnameRef.current !== armed.pathname ||
+          Date.now() - armed.at > 120_000
+        ) {
+          shareReturnArmedRef.current = null;
+          return false;
+        }
+        shareReturnArmedRef.current = null;
+        const moveTaskToBack = (
+          ShareIntentModule as unknown as {
+            moveTaskToBack?: () => boolean;
+          } | null
+        )?.moveTaskToBack;
+        if (typeof moveTaskToBack !== "function") return false;
+        try {
+          console.log("[OCR][NAV-DIAG] Atras tras importar: moveTaskToBack");
+          return moveTaskToBack() === true;
+        } catch (error) {
+          console.error("[OCR][NAV-DIAG] moveTaskToBack fallo", error);
+          return false;
+        }
+      }
+    );
+    return () => subscription.remove();
+  }, []);
 
   // El Intent se materializa en almacenamiento temporal inmediatamente.
   // Este efecto no espera a navegación ni a ningún otro estado: copia el
@@ -200,6 +254,7 @@ function RootLayoutContent() {
                 setPendingCsv(null);
                 shownShareRef.current = null;
                 resetShareIntent();
+                armShareReturn();
               },
             },
             {
@@ -239,6 +294,7 @@ function RootLayoutContent() {
                   setPendingCsv(null);
                   shownShareRef.current = null;
                   resetShareIntent();
+                  armShareReturn();
                 }
               },
             },
@@ -256,6 +312,7 @@ function RootLayoutContent() {
         setPendingCsv(null);
         shownShareRef.current = null;
         resetShareIntent();
+        armShareReturn();
       }
     })();
   }, [pendingCsv, isReady, showDialog, resetShareIntent]);
