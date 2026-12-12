@@ -7,6 +7,12 @@ export type PendingSharedCsv = {
   uri: string;
   name: string;
   createdAt: number;
+  // Huella del contenido: en caliente el mismo ACTION_SEND puede
+  // emitirse 2-3 veces (OnNewIntent + refresh de AppState de
+  // expo-share-intent). Sin esto, cada emisión borraba el pendiente
+  // anterior, creaba otro temporal y el diálogo reaparecía
+  // duplicado tras importar. Entradas antiguas no lo traen.
+  contentKey?: string;
 };
 
 function makeTemporaryUri(): string {
@@ -16,7 +22,30 @@ function makeTemporaryUri(): string {
     throw new Error("No está disponible el almacenamiento temporal de la aplicación.");
   }
 
-  return `${cacheDirectory}ocr-shared-${Date.now()}.csv`;
+  const suffix = Math.random().toString(36).slice(2, 10);
+  return `${cacheDirectory}ocr-shared-${Date.now()}-${suffix}.csv`;
+}
+
+/** Huella no criptográfica para deduplicar emisiones del mismo CSV. */
+export function sharedCsvContentKey(name: string, csvText: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < csvText.length; index += 1) {
+    hash ^= csvText.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${name}|${csvText.length}|${(hash >>> 0).toString(16)}`;
+}
+
+async function contentKeyForFile(
+  name: string,
+  uri: string
+): Promise<string | null> {
+  try {
+    const csvText = await FileSystem.readAsStringAsync(uri);
+    return sharedCsvContentKey(name, csvText);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -34,11 +63,7 @@ export async function enqueueSharedCsv(file: {
     throw new Error("El Intent compartido no contiene una URI válida.");
   }
 
-  const previous = await loadPendingSharedCsv();
-  if (previous) {
-    await removeTemporaryFile(previous.uri);
-  }
-
+  const name = file.name?.trim() || "compartido.csv";
   const localUri = makeTemporaryUri();
 
   try {
@@ -54,10 +79,34 @@ export async function enqueueSharedCsv(file: {
     await FileSystem.writeAsStringAsync(localUri, csvText);
   }
 
+  const contentKey = await contentKeyForFile(name, localUri);
+  const previous = await loadPendingSharedCsv();
+
+  // Mismo CSV ya pendiente (re-emisión en caliente): se conserva el
+  // pendiente original y se descarta la copia recién hecha, en vez
+  // de borrar el original y mostrar el diálogo otra vez.
+  if (previous && contentKey) {
+    const previousKey =
+      previous.contentKey ??
+      (await contentKeyForFile(previous.name, previous.uri));
+    if (previousKey === contentKey) {
+      await removeTemporaryFile(localUri);
+      console.log(
+        "[OCR][CSV-DIAG] Intent duplicado ignorado: el mismo CSV ya estaba en cola"
+      );
+      return previous;
+    }
+  }
+
+  if (previous) {
+    await removeTemporaryFile(previous.uri);
+  }
+
   const pending: PendingSharedCsv = {
     uri: localUri,
-    name: file.name?.trim() || "compartido.csv",
+    name,
     createdAt: Date.now(),
+    ...(contentKey ? { contentKey } : {}),
   };
 
   await AsyncStorage.setItem(

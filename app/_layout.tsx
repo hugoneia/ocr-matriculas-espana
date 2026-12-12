@@ -63,7 +63,13 @@ function RootLayoutContent() {
   const { isReady, hasShareIntent, shareIntent, error: shareIntentError, resetShareIntent } = useShareIntentContext();
   const { dialog, showDialog, closeDialog } = useAppDialog();
   const [pendingCsv, setPendingCsv] = useState<PendingSharedCsv | null>(null);
-  const queuedShareRef = useRef<string | null>(null);
+  // Claves ya encoladas con caducidad: en caliente el mismo intent
+  // puede emitirse varias veces y antes la clave se limpiaba en
+  // cuanto hasShareIntent pasaba a false (tras resetShareIntent),
+  // así que la re-emisión volvía a encolar y el diálogo salía
+  // duplicado. La deduplicación de fondo es por contenido en
+  // lib/share-csv-queue.ts.
+  const queuedShareKeysRef = useRef<Map<string, number>>(new Map());
   const shownShareRef = useRef<string | null>(null);
 
   // El Intent se materializa en almacenamiento temporal inmediatamente.
@@ -85,7 +91,6 @@ function RootLayoutContent() {
     });
 
     if (!hasShareIntent) {
-      queuedShareRef.current = null;
       return;
     }
 
@@ -103,8 +108,18 @@ function RootLayoutContent() {
     }
 
     const key = `${sharedFile.path}:${sharedFile.fileName ?? ""}`;
-    if (queuedShareRef.current === key) return;
-    queuedShareRef.current = key;
+    const now = Date.now();
+    for (const [seenKey, seenAt] of queuedShareKeysRef.current) {
+      if (now - seenAt > 30_000) queuedShareKeysRef.current.delete(seenKey);
+    }
+    // Limpiar el intent ya, antes de cualquier await, para cerrar la
+    // ventana en la que un refresh de AppState lo re-emitía.
+    resetShareIntent();
+    if (queuedShareKeysRef.current.has(key)) {
+      console.log("[OCR][CSV-DIAG] emisión repetida del intent ignorada");
+      return;
+    }
+    queuedShareKeysRef.current.set(key, now);
 
     void (async () => {
       try {
@@ -114,11 +129,11 @@ function RootLayoutContent() {
           name: sharedFile.fileName,
         });
         console.log("[OCR][CSV-DIAG] CSV en cola:", pending.uri);
-        resetShareIntent();
-        setPendingCsv(pending);
+        setPendingCsv((current) =>
+          current && current.uri === pending.uri ? current : pending
+        );
       } catch (error) {
-        queuedShareRef.current = null;
-        resetShareIntent();
+        queuedShareKeysRef.current.delete(key);
         console.error("[OCR][CSV-DIAG] no se pudo preparar el CSV compartido:", error);
         showDialog({
           title: "Error",
@@ -147,7 +162,7 @@ function RootLayoutContent() {
       // No sobrescribir un CSV ya en curso: el efecto del intent puede
       // haber encolado uno nuevo mientras se leía la cola (arranque en
       // frío); un setPendingCsv(null) borraría el diálogo pendiente.
-      if (queuedShareRef.current != null || shownShareRef.current != null) {
+      if (queuedShareKeysRef.current.size > 0 || shownShareRef.current != null) {
         console.log("[OCR][CSV-DIAG] cola al montar ignorada: ya hay un CSV en curso");
         return;
       }
