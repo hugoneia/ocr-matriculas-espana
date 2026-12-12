@@ -58,9 +58,12 @@ const LOCATION_MAX_ACCURACY_METERS = 75;
 // el temporizador de revalidación llama cada 10 s).
 const LOCATION_RESTART_MIN_INTERVAL_MS = 15_000;
 const LOCATION_UPDATE_DISTANCE_METERS = 5;
-// B4: la lista visible de Cámara muestra como mucho las 50 detecciones
-// más recientes; el historial completo sigue en AsyncStorage.
-const MAX_VISIBLE_SCANNED_PLATES = 50;
+// La lista visible de Cámara muestra todo el historial guardado, sin el
+// límite de 50 de la Fase 2 (B4): en el baseline no había límite visible.
+// La FlatList de ScannedPlatesList ya virtualiza (initialNumToRender 20,
+// windowSize 5) y las filas están memoizadas, así que mostrar las 500
+// del historial no re-renderiza la lista entera ni frena la detección.
+const MAX_VISIBLE_SCANNED_PLATES = ALL_DETECTIONS_MAX_ENTRIES;
 const APP_VERSION = Constants.expoConfig?.version ?? '1.0.0';
 
 const ZOOM_PRESETS = [0.0, 0.2, 0.33, 0.66];

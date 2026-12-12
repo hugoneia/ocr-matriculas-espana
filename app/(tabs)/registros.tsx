@@ -1321,7 +1321,7 @@ export default function RegistrosScreen() {
 
 const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   content: { paddingBottom: 40 },
-  section: { marginBottom: 24, backgroundColor: colors.surface, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  section: { marginBottom: 24, backgroundColor: colors.card, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 },
   historyActions: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 },
   buttonAddManual: { width: 42, height: 42, borderRadius: 8, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' },
@@ -1336,12 +1336,12 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   buttonSmallText: { color: 'white', fontSize: 12, fontWeight: '600' },
   helpText: { color: colors.muted, fontSize: 13, lineHeight: 18, marginBottom: 12 },
   statusText: { fontSize: 14, color: colors.success, marginBottom: 12, fontWeight: '500' },
-  plateItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: colors.background, paddingVertical: 12, paddingHorizontal: 12, borderRadius: 8, marginBottom: 8 },
+  plateItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: colors.cardInset, paddingVertical: 12, paddingHorizontal: 12, borderRadius: 8, marginBottom: 8 },
   plateActions: { flexDirection: 'row', alignItems: 'center', gap: 14 },
   homeButton: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
   deleteButton: { width: 30, height: 38, alignItems: 'center', justifyContent: 'center' },
   plateText: { fontSize: 16, fontWeight: 'bold', color: colors.foreground },
-  plateTextInRegistry: { color: colors.error },
+  plateTextInRegistry: { color: '#FF3B30' },
   plateSubText: { fontSize: 12, color: colors.muted, marginTop: 2 },
   emptyText: { fontSize: 14, color: colors.muted, fontStyle: 'italic', textAlign: 'center', marginVertical: 8 },
 });

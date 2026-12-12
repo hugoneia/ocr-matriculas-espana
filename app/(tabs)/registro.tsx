@@ -1143,7 +1143,7 @@ export default function AjustesScreen() {
 
 const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   content: { paddingBottom: 40 },
-  section: { marginBottom: 24, backgroundColor: colors.surface, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
+  section: { marginBottom: 24, backgroundColor: colors.card, padding: 16, borderRadius: 12, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.1, shadowRadius: 2, elevation: 2 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
   sectionTitle: { fontSize: 18, fontWeight: 'bold', color: colors.foreground },
   subSectionTitle: { fontSize: 14, fontWeight: '600', color: colors.muted, marginBottom: 8 },
@@ -1151,7 +1151,7 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   timeField: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingVertical: 8, borderBottomColor: colors.border, borderBottomWidth: 1 },
   timeLabel: { flex: 1, fontSize: 14, color: colors.foreground, fontWeight: '600' },
   timeInput: { width: 74, borderWidth: 1, borderColor: colors.border, borderRadius: 8, paddingVertical: 7, paddingHorizontal: 9, backgroundColor: colors.background, textAlign: 'center', fontSize: 15, color: '#007AFF' },
-  globalToggleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, backgroundColor: colors.background, padding: 12, borderRadius: 8 },
+  globalToggleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, backgroundColor: colors.cardInset, padding: 12, borderRadius: 8 },
   globalToggleLabel: { fontSize: 15, fontWeight: '600', color: colors.foreground, flex: 1, paddingRight: 12 },
   button: { backgroundColor: '#007AFF', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center', marginTop: 12 },
   buttonPurple: { backgroundColor: '#007AFF', marginTop: 0 },
@@ -1160,7 +1160,7 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   halfButton: { flex: 1 },
   buttonText: { color: 'white', fontSize: 16, fontWeight: '600' },
   rulesList: { marginTop: 16 },
-  ruleItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.background, padding: 10, borderRadius: 8, marginBottom: 8, borderWidth: 1, borderColor: colors.border },
+  ruleItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.cardInset, padding: 10, borderRadius: 8, marginBottom: 8, borderWidth: 1, borderColor: colors.border },
   reorderButtons: { flexDirection: 'column', marginRight: 6 },
   reorderButton: { padding: 2 },
   ruleCopy: { flex: 1 },

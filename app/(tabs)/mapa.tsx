@@ -939,7 +939,7 @@ export default function MapaScreen() {
 const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.card,
     borderRadius: 12,
     overflow: "hidden",
   },
