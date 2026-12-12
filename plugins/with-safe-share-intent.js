@@ -202,53 +202,6 @@ function applyNullableTargetFilePatch(source) {
   return source.replace(oldBlock, newBlock);
 }
 
-const NO_TASK_FALLBACK_MARKER = "OCR_NO_TASK_FALLBACK_PROCESS_IN_PLACE";
-
-// Líneas Kotlin para el caso sin tarea original: se registra el caso y el
-// intent se procesa en la actividad actual, sin relanzar. No hay `return`:
-// al salir del `if`, handleShareIntent sigue con su flujo normal en la
-// actividad actual. El relanzamiento con FLAG_ACTIVITY_NEW_TASK creaba una
-// actividad nueva y la carrera OnCreate(B) antes que OnDestroy(A) dejaba
-// instance = null, con lo que el intent moría en una NPE silenciosa de
-// notifyShareIntent (instance!!). Portado de LPD (c1cf426).
-function buildNoTaskFallbackLines(indent) {
-  return [
-    indent +
-      'Log.w("OCRShareIntent", "No se encontró tarea original; se procesa el intent en la actividad actual sin relanzar")',
-    indent + "// " + NO_TASK_FALLBACK_MARKER + ": sin return a propósito.",
-    indent + "// Al salir de este if, handleShareIntent sigue con su flujo normal",
-    indent + "// en la actividad actual, en vez de relanzar con FLAG_ACTIVITY_NEW_TASK.",
-  ];
-}
-
-function applyNoTaskFallbackPatch(source) {
-  if (source.includes(NO_TASK_FALLBACK_MARKER)) {
-    if (source.includes("activity.startActivity(newIntent)")) {
-      throw new Error(
-        "El relanzamiento de respaldo sigue presente tras el parche de proceso en sitio."
-      );
-    }
-    return source;
-  }
-
-  const oldFallbackPattern =
-    /^([ \t]*)Log\.w\("OCRShareIntent", "No se encontró tarea original; se conserva el relanzamiento de respaldo"\)\n\1val newIntent = Intent\(intent\)\.apply \{\n\1    addFlags\(Intent\.FLAG_ACTIVITY_NEW_TASK\)\n\1\}\n\1activity\.startActivity\(newIntent\)\n\1activity\.finish\(\)\n\1return$/m;
-
-  const matches = source.match(
-    new RegExp(oldFallbackPattern.source, "gm")
-  );
-  if (!matches || matches.length !== 1) {
-    throw new Error(
-      "No se reconoce exactamente un relanzamiento de respaldo; encontrados: " +
-        (matches ? matches.length : 0)
-    );
-  }
-
-  return source.replace(oldFallbackPattern, (match, indent) =>
-    buildNoTaskFallbackLines(indent).join("\n")
-  );
-}
-
 function countText(source, value) {
   if (typeof source !== "string" || typeof value !== "string") {
     throw new Error("countText requiere dos cadenas de texto.");
@@ -418,39 +371,28 @@ function applyPatch(source) {
   const baseMarker = "OCR_SAFE_SHARE_INTENT_PATCH";
   const hotMarker = "OCR_NO_RELAUNCH_ON_NEW_INTENT";
 
-  function buildDirectTaskDispatch(indent) {
+  // Sin reenvío a tarea existente: reenviar generaba un segundo
+  // onNewIntent en la tarea destino más finish() en origen, y esa
+  // doble entrega es una de las fuentes de diálogos duplicados.
+  // Con singleTask la actividad que recibe el intent es la de la
+  // app; se procesa en sitio sea o no raíz de su tarea.
+  function buildProcessInPlaceBlock(indent) {
     return [
-      indent + "if (!fromNewIntent && activity != null && !activity.isTaskRoot) {",
-      indent + "    // OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK",
-      indent + "    val existingTask = try {",
-      indent + "        val manager = activity.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager",
-      indent + "        manager?.appTasks?.firstOrNull { task ->",
-      indent + "            task.taskInfo.id != activity.taskId &&",
-      indent + "                task.taskInfo.baseActivity?.className == activity.javaClass.name",
-      indent + "        }",
-      indent + "    } catch (error: Exception) {",
-      indent + '        Log.w("OCRShareIntent", "No se pudieron consultar las tareas de OCR", error)',
-      indent + "        null",
-      indent + "    }",
-      indent + "    if (existingTask != null) {",
-      indent + "        val forwardedIntent = Intent(intent).apply {",
-      indent + "            component = android.content.ComponentName(activity.packageName, activity.javaClass.name)",
-      indent + "            flags = (flags and (Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK).inv()) or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP",
-      indent + "        }",
-      indent + "        try {",
-      indent + '            Log.i("OCRShareIntent", "Reenviando Intent a la tarea original: origen=" + activity.taskId + " destino=" + existingTask.taskInfo.id)',
-      indent + "            existingTask.startActivity(activity, forwardedIntent, null)",
-      indent + '            Log.i("OCRShareIntent", "Intent entregado a la tarea original")',
-      indent + "            activity.finish()",
-      indent + "            return",
-      indent + "        } catch (error: Exception) {",
-      indent + '            Log.e("OCRShareIntent", "No se pudo reenviar el Intent a la tarea original", error)',
-      indent + "        }",
-      indent + "    }",
-      ...buildNoTaskFallbackLines(indent + "    "),
+      indent + "if (activity != null && !activity.isTaskRoot) {",
+      indent + "    // OCR_PROCESS_IN_PLACE_NO_FORWARD: sin startActivity ni",
+      indent + "    // finish; el intent se procesa en esta actividad.",
+      indent + '    Log.i("OCRShareIntent", "Actividad no raíz: taskId=" + activity.taskId + " isTaskRoot=false flags=" + intent.flags + " fromNewIntent=" + fromNewIntent + "; se procesa en sitio")',
       indent + "}"
     ].join("\n");
   }
+
+  const handleLogLine =
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " taskId=" + (activity?.taskId ?: -1) + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity") + " flags=" + intent.flags + " action=" + intent.action + " type=" + intent.type)';
+  const oldHandleLogLine =
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity"))';
+  const newIntentLogLine =
+    'Log.i("OCRShareIntent", "OnNewIntent recibido action=" + it.action + " type=" + it.type + " flags=" + it.flags)';
+  const oldNewIntentLogLine = 'Log.i("OCRShareIntent", "OnNewIntent recibido")';
 
   const baseValid =
     result.includes("fallbackMimeType: String? = null") &&
@@ -480,43 +422,44 @@ function applyPatch(source) {
     throw new Error("La validación del parche base ha fallado.");
   }
 
-  if (result.includes(hotMarker)) {
-    const hotValid =
+  const validateHot = () => {
+    const valid =
+      result.includes(hotMarker) &&
       result.includes("handleShareIntent(intent: Intent, fromNewIntent: Boolean = false)") &&
       result.includes("handleShareIntent(it, fromNewIntent = true)") &&
-      result.includes("OnNewIntent recibido") &&
-      result.includes("handleShareIntent(ExpoShareIntentSingleton.intent!!);");
-    if (!hotValid) throw new Error("El parche de app caliente existente está incompleto.");
-    const forwardMarker = "OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK";
-    const forwardIsValid = () =>
-      result.includes("existingTask.startActivity(activity, forwardedIntent, null)") &&
-      result.includes("Intent.FLAG_ACTIVITY_CLEAR_TOP") &&
-      result.includes("Intent.FLAG_ACTIVITY_SINGLE_TOP") &&
-      result.includes("android.content.ComponentName(activity.packageName, activity.javaClass.name)");
-    if (result.includes(forwardMarker)) {
-      if (!forwardIsValid()) throw new Error("El reenvío nativo a la tarea original está incompleto.");
-      result = applyNoTaskFallbackPatch(result);
-      if (
-        !result.includes(NO_TASK_FALLBACK_MARKER) ||
-        result.includes("activity.startActivity(newIntent)")
-      ) {
-        throw new Error("El fallback sin tarea original sigue relanzando.");
-      }
-      return result;
+      result.includes(newIntentLogLine) &&
+      result.includes(handleLogLine) &&
+      result.includes("OCR_PROCESS_IN_PLACE_NO_FORWARD") &&
+      result.includes("handleShareIntent(ExpoShareIntentSingleton.intent!!);") &&
+      !result.includes("OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK") &&
+      !result.includes("existingTask") &&
+      !result.includes("activity.startActivity") &&
+      !result.includes("activity.finish()") &&
+      !result.includes("handleShareIntent(intent, fromNewIntent = true)");
+    if (!valid) {
+      throw new Error("La validación del parche de app caliente ha fallado.");
     }
-    result = replaceKotlinIfBlock(
-      result,
-      "if (!fromNewIntent && activity != null && !activity.isTaskRoot) {",
-      indent => buildDirectTaskDispatch(indent),
-      "reenvío en caliente"
-    );
-    if (!result.includes(forwardMarker) || !forwardIsValid()) throw new Error("Falló la validación del reenvío a la tarea original.");
-    if (
-      !result.includes(NO_TASK_FALLBACK_MARKER) ||
-      result.includes("activity.startActivity(newIntent)")
-    ) {
-      throw new Error("El fallback sin tarea original sigue relanzando.");
+  };
+
+  if (result.includes(hotMarker)) {
+    // Migración desde versiones anteriores: el bloque de reenvío a
+    // tarea existente (o el relanzamiento NEW_TASK) se sustituye
+    // por proceso en sitio, y los logs se actualizan con el origen.
+    if (!result.includes("OCR_PROCESS_IN_PLACE_NO_FORWARD")) {
+      result = replaceKotlinIfBlock(
+        result,
+        "if (!fromNewIntent && activity != null && !activity.isTaskRoot) {",
+        (indent) => buildProcessInPlaceBlock(indent),
+        "proceso en sitio sin reenvío"
+      );
     }
+    if (result.includes(oldHandleLogLine)) {
+      result = result.replace(oldHandleLogLine, handleLogLine);
+    }
+    if (result.includes(oldNewIntentLogLine)) {
+      result = result.replace(oldNewIntentLogLine, newIntentLogLine);
+    }
+    validateHot();
     return result;
   }
   const signaturePattern =
@@ -548,9 +491,8 @@ function applyPatch(source) {
     result,
     coldCondition,
     indent =>
-      indent + 'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity"))\n' +
-      buildDirectTaskDispatch(indent),
-    "desvío de arranque"
+      indent + handleLogLine + "\n" + buildProcessInPlaceBlock(indent),
+    "proceso en sitio sin reenvío"
   );
   const newIntentPattern =
     /^([ \t]*)OnNewIntent \{\n\1([ \t]+)handleShareIntent\(it\)\n\1\}/gm;
@@ -568,30 +510,14 @@ function applyPatch(source) {
     return indent +
       "OnNewIntent {\n" +
       inner +
-      'Log.i("OCRShareIntent", "OnNewIntent recibido")\n' +
+      newIntentLogLine + "\n" +
       inner +
       "handleShareIntent(it, fromNewIntent = true)\n" +
       indent +
       "}";
   });
 
-  const hotValid =
-    result.includes(hotMarker) &&
-    result.includes("handleShareIntent(intent: Intent, fromNewIntent: Boolean = false)") &&
-    result.includes("!fromNewIntent && activity != null && !activity.isTaskRoot") &&
-    result.includes("handleShareIntent(it, fromNewIntent = true)") &&
-    result.includes("OnNewIntent recibido") &&
-    result.includes("handleShareIntent(ExpoShareIntentSingleton.intent!!);") &&
-    result.includes(NO_TASK_FALLBACK_MARKER) &&
-    !result.includes("activity.startActivity(newIntent)") &&
-    result.includes("activity.finish()") &&
-    result.includes("OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK") &&
-    result.includes("existingTask.startActivity(activity, forwardedIntent, null)") &&
-    !result.includes("handleShareIntent(intent, fromNewIntent = true)");
-
-  if (!hotValid) {
-    throw new Error("La validación final del parche de app caliente ha fallado.");
-  }
+  validateHot();
 
   return result;
 }
@@ -693,35 +619,149 @@ function applyListenerPatch(source) {
   return updated;
 }
 
-// moveTaskToBack para el retorno en un atras tras importar por
-// share: con singleTask, LPD/OCR vive en su propia tarea y atras
-// recorria la pila JS interna (dialogo, detalle, pestanas) sin
-// llegar a la app anterior. JS lo llama solo cuando se llego por
-// share y el dialogo ya se resolvio; la tarea conserva su estado.
-function applyMoveTaskToBackPatch(source) {
-  const marker = "OCR_MOVE_TASK_TO_BACK";
-  if (source.includes(marker)) {
-    if (!source.includes('Function("moveTaskToBack")')) {
-      throw new Error("El parche moveTaskToBack existente esta incompleto.");
-    }
-    return source;
-  }
-  const anchor = `        Function("clearShareIntent") { _: String ->
-            ExpoShareIntentSingleton.intent = null
+// Consumo del intent + moveTaskToBack.
+//
+// Consumo: clearShareIntent solo anulaba el singleton, pero
+// activity.intent seguía siendo el ACTION_SEND. Al recrearse la
+// actividad, el listener de ciclo de vida re-armaba el singleton
+// desde activity.intent y el refresh de JS re-emitía el CSV ya
+// importado/cancelado. Ahora, tras emitir (notifyShareIntent) y en
+// clearShareIntent, se consume de verdad: singleton a null,
+// isPending a false y activity.setIntent(Intent()).
+//
+// moveTaskToBack para el retorno en un atrás tras importar por
+// share: raíz -> moveTaskToBack(true) conserva la tarea; no raíz
+// -> finish() revela la anterior (moveTaskToBack devolvería false
+// y el retorno se perdía). JS lo llama solo cuando se llegó por
+// share y el diálogo ya se resolvió.
+function applyConsumeAndMovePatch(source) {
+  let result = source;
+
+  // 1) Helper de consumo en el companion, tras notifyError parcheado.
+  const notifyErrorBlock = `        private fun notifyError(message: String) {
+            val current = instance ?: return
+            current.sendEvent("onError", mapOf("value" to message))
         }`;
-  const matches = source.split(anchor).length - 1;
-  if (matches !== 1) {
-    throw new Error(
-      "No se reconoce exactamente un bloque clearShareIntent; encontrados: " + matches
+  const consumeHelper = notifyErrorBlock + `
+
+        // OCR_CONSUME_SHARE_INTENT: consumir de verdad el intent ya
+        // emitido para que una recreación de actividad no lo re-arme
+        // desde activity.intent ni el refresh lo re-emita.
+        private fun consumeShareIntent() {
+            ExpoShareIntentSingleton.intent = null
+            ExpoShareIntentSingleton.isPending = false
+            try {
+                instance?.currentActivity?.setIntent(Intent())
+            } catch (error: Exception) {
+                Log.w("OCRShareIntent", "No se pudo consumir el intent de la actividad", error)
+            }
+        }`;
+  if (!result.includes("OCR_CONSUME_SHARE_INTENT")) {
+    result = replaceOnce(
+      result,
+      notifyErrorBlock,
+      consumeHelper,
+      "helper de consumo del intent"
     );
   }
-  const addition = anchor + `
 
-        // OCR_MOVE_TASK_TO_BACK
+  // 2) Consumir tras emitir en notifyShareIntent.
+  const notifyEmitBlock = `            notifyState("pending")
+            instance!!.sendEvent("onChange", mapOf("value" to value))
+        }`;
+  const notifyEmitConsumed = `            notifyState("pending")
+            instance!!.sendEvent("onChange", mapOf("value" to value))
+            consumeShareIntent()
+        }`;
+  if (!result.includes(notifyEmitConsumed)) {
+    result = replaceOnce(
+      result,
+      notifyEmitBlock,
+      notifyEmitConsumed,
+      "consumo tras emitir"
+    );
+  }
+
+  // 3) Log de origen en getShareIntent (frío/refresh).
+  const getShareIntentBlock = `            if (ExpoShareIntentSingleton.intent?.type != null) {
+                handleShareIntent(ExpoShareIntentSingleton.intent!!);`;
+  const getShareIntentLogged = `            if (ExpoShareIntentSingleton.intent?.type != null) {
+                Log.i("OCRShareIntent", "getShareIntent: emitiendo intent del singleton (origen frío/refresh)")
+                handleShareIntent(ExpoShareIntentSingleton.intent!!);`;
+  if (!result.includes(getShareIntentLogged)) {
+    result = replaceOnce(
+      result,
+      getShareIntentBlock,
+      getShareIntentLogged,
+      "log de origen getShareIntent"
+    );
+  }
+
+  // 4) clearShareIntent consume también el intent de la actividad.
+  const clearOriginal = `        Function("clearShareIntent") { _: String ->
+            ExpoShareIntentSingleton.intent = null
+        }`;
+  const clearConsuming = `        Function("clearShareIntent") { _: String ->
+            // OCR_CONSUME_SHARE_INTENT_CLEAR
+            consumeShareIntent()
+        }`;
+  if (!result.includes(clearConsuming)) {
+    result = replaceOnce(
+      result,
+      clearOriginal,
+      clearConsuming,
+      "clearShareIntent consumiendo"
+    );
+  }
+
+  // 5) moveTaskToBack raíz/no-raíz (migra el bloque anterior).
+  const moveBlock = `        // OCR_MOVE_TASK_TO_BACK: raíz -> moveTaskToBack(true) conserva
+        // la tarea; no raíz -> finish() revela la actividad anterior.
+        Function("moveTaskToBack") {
+            val current = instance?.currentActivity
+            if (current == null) {
+                Log.w("OCRShareIntent", "moveTaskToBack sin actividad actual")
+                false
+            } else if (current.isTaskRoot) {
+                val moved = current.moveTaskToBack(true)
+                Log.i("OCRShareIntent", "moveTaskToBack raíz taskId=" + current.taskId + " resultado=" + moved)
+                moved
+            } else {
+                Log.i("OCRShareIntent", "moveTaskToBack no raíz taskId=" + current.taskId + "; finish()")
+                current.finish()
+                true
+            }
+        }`;
+  const moveOldBlock = `        // OCR_MOVE_TASK_TO_BACK
         Function("moveTaskToBack") {
             instance?.currentActivity?.moveTaskToBack(true) ?: false
         }`;
-  return source.replace(anchor, addition);
+  if (result.includes(moveOldBlock)) {
+    result = result.replace(moveOldBlock, moveBlock);
+  } else if (!result.includes(moveBlock)) {
+    result = replaceOnce(
+      result,
+      clearConsuming,
+      clearConsuming + "\n\n" + moveBlock,
+      "moveTaskToBack raíz/no-raíz"
+    );
+  }
+
+  const valid =
+    result.includes("OCR_CONSUME_SHARE_INTENT") &&
+    result.includes("private fun consumeShareIntent()") &&
+    countText(result, "consumeShareIntent()") === 3 &&
+    result.includes("instance?.currentActivity?.setIntent(Intent())") &&
+    result.includes("ExpoShareIntentSingleton.isPending = false") &&
+    result.includes("OCR_CONSUME_SHARE_INTENT_CLEAR") &&
+    result.includes("getShareIntent: emitiendo intent del singleton") &&
+    result.includes(moveBlock) &&
+    !result.includes("instance?.currentActivity?.moveTaskToBack(true) ?: false");
+  if (!valid) {
+    throw new Error("La validación de consumo/moveTaskToBack ha fallado.");
+  }
+
+  return result;
 }
 
 module.exports = function withSafeShareIntent(config) {
@@ -763,7 +803,7 @@ module.exports = function withSafeShareIntent(config) {
       const kotlinOriginal = fs.readFileSync(target, "utf8");
       const hookOriginal = fs.readFileSync(hookTarget, "utf8");
 
-      const kotlinUpdated = applyMoveTaskToBackPatch(applyPatch(kotlinOriginal));
+      const kotlinUpdated = applyConsumeAndMovePatch(applyPatch(kotlinOriginal));
       assertBalancedKotlinBraces(kotlinUpdated);
       const hookUpdated = applyListenerPatch(hookOriginal);
 

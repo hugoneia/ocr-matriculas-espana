@@ -71,11 +71,28 @@ function RootLayoutContent() {
   // lib/share-csv-queue.ts.
   const queuedShareKeysRef = useRef<Map<string, number>>(new Map());
   const shownShareRef = useRef<string | null>(null);
+  // URIs de pendientes ya resueltos (importado/cancelado): si una
+  // re-emisión resucitada vuelve a poner el mismo pendiente, su
+  // diálogo no se reabre. La defensa de fondo es el tombstone por
+  // contenido en lib/share-csv-queue.ts; esto cubre la misma URI.
+  const resolvedShareUrisRef = useRef<Map<string, number>>(new Map());
+  const markShareResolved = (uri: string) => {
+    const now = Date.now();
+    for (const [seenUri, seenAt] of resolvedShareUrisRef.current) {
+      if (now - seenAt > 300_000) resolvedShareUrisRef.current.delete(seenUri);
+    }
+    resolvedShareUrisRef.current.set(uri, now);
+  };
   // Retorno en un atras tras importar por share (espejo de LPD):
   // con singleTask, OCR vive en su propia tarea y atras recorria
   // la pila JS interna sin llegar a la app anterior. Al resolverse
-  // el CSV se arma; el primer atras en la misma ruta mueve la
-  // tarea al fondo y revela la app anterior conservando el estado.
+  // el CSV se arma con la ruta actual (pathnameRef, no un cierre
+  // obsoleto); atras en otra ruta navega dentro de la app sin
+  // desarmar, y al volver a la ruta armada el siguiente atras mueve
+  // la tarea al fondo y revela la app anterior conservando el
+  // estado. Solo se desarma si moveTaskToBack devuelve true: antes
+  // se desarmaba al cambiar de ruta, a los 120 s o antes de llamar,
+  // y si el movimiento fallaba el retorno se perdía.
   const shareReturnArmedRef = useRef<{
     pathname: string | null;
     at: number;
@@ -100,14 +117,9 @@ function RootLayoutContent() {
         const armed = shareReturnArmedRef.current;
         if (!armed) return false;
         if (dialogRef.current || pendingCsvRef.current) return false;
-        if (
-          pathnameRef.current !== armed.pathname ||
-          Date.now() - armed.at > 120_000
-        ) {
-          shareReturnArmedRef.current = null;
-          return false;
-        }
-        shareReturnArmedRef.current = null;
+        // Otra ruta: atras navega dentro de la app y el retorno
+        // sigue armado para cuando se vuelva a la ruta de llegada.
+        if (pathnameRef.current !== armed.pathname) return false;
         const moveTaskToBack = (
           ShareIntentModule as unknown as {
             moveTaskToBack?: () => boolean;
@@ -116,7 +128,11 @@ function RootLayoutContent() {
         if (typeof moveTaskToBack !== "function") return false;
         try {
           console.log("[OCR][NAV-DIAG] Atras tras importar: moveTaskToBack");
-          return moveTaskToBack() === true;
+          const moved = moveTaskToBack() === true;
+          // Desarmar solo si el movimiento funcionó; si no, el
+          // siguiente atras lo reintenta en vez de perderse.
+          if (moved) shareReturnArmedRef.current = null;
+          return moved;
         } catch (error) {
           console.error("[OCR][NAV-DIAG] moveTaskToBack fallo", error);
           return false;
@@ -178,10 +194,19 @@ function RootLayoutContent() {
     void (async () => {
       try {
         console.log("[OCR][CSV-DIAG] copiando CSV compartido a caché propia:", sharedFile.fileName);
-        const pending = await enqueueSharedCsv({
+        const { pending, alreadyResolved } = await enqueueSharedCsv({
           uri: sharedFile.path,
           name: sharedFile.fileName,
         });
+        if (alreadyResolved || !pending) {
+          // Re-emisión resucitada de un CSV ya importado/cancelado
+          // (tombstone en la cola): sin diálogo y sin rearmar el
+          // retorno, que ya quedó armado al resolverse.
+          console.log(
+            "[OCR][CSV-DIAG] CSV ya resuelto; no se muestra diálogo"
+          );
+          return;
+        }
         console.log("[OCR][CSV-DIAG] CSV en cola:", pending.uri);
         setPendingCsv((current) =>
           current && current.uri === pending.uri ? current : pending
@@ -229,6 +254,17 @@ function RootLayoutContent() {
   // El diálogo solo se muestra con la app lista y con un CSV pendiente.
   useEffect(() => {
     if (!pendingCsv || !isReady) return;
+    if (resolvedShareUrisRef.current.has(pendingCsv.uri)) {
+      // Mismo pendiente resucitado tras resolverse: no reabrir el
+      // diálogo y limpiar la cola por si volvió a persistirse.
+      console.log(
+        "[OCR][CSV-DIAG] pendiente ya resuelto; diálogo no reabierto:",
+        pendingCsv.name
+      );
+      void clearPendingSharedCsv();
+      setPendingCsv(null);
+      return;
+    }
     if (shownShareRef.current === pendingCsv.uri) return;
     shownShareRef.current = pendingCsv.uri;
 
@@ -240,6 +276,9 @@ function RootLayoutContent() {
         const hasExistingPlates = Object.keys(currentPlates).length > 0;
 
         showDialog({
+          // id anti-duplicado: el proveedor descarta un segundo
+          // diálogo con el mismo id visible o en cola.
+          id: `shared-csv:${pendingCsv.contentKey ?? pendingCsv.uri}`,
           title: "CSV recibido",
           message: hasExistingPlates
             ? "El archivo contiene una lista de matrículas. Si continúas, sustituirá la lista de cotejo actual. ¿Deseas reemplazarla?"
@@ -252,7 +291,7 @@ function RootLayoutContent() {
               onPress: () => {
                 void clearPendingSharedCsv();
                 setPendingCsv(null);
-                shownShareRef.current = null;
+                markShareResolved(pendingCsv.uri);
                 resetShareIntent();
                 armShareReturn();
               },
@@ -292,7 +331,7 @@ function RootLayoutContent() {
                 } finally {
                   await clearPendingSharedCsv();
                   setPendingCsv(null);
-                  shownShareRef.current = null;
+                  markShareResolved(pendingCsv.uri);
                   resetShareIntent();
                   armShareReturn();
                 }
@@ -310,7 +349,7 @@ function RootLayoutContent() {
         });
         await clearPendingSharedCsv();
         setPendingCsv(null);
-        shownShareRef.current = null;
+        markShareResolved(pendingCsv.uri);
         resetShareIntent();
         armShareReturn();
       }

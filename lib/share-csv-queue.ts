@@ -2,6 +2,13 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
 
 const OCR_SHARED_CSV_QUEUE_KEY = "ocr_shared_csv_queue";
+const OCR_SHARED_CSV_RESOLVED_KEY = "ocr_shared_csv_resolved_keys";
+// Tombstone anti-resurrección: tras importar/cancelar, una re-emisión
+// tardía del mismo intent (recreación de actividad, refresh) no debe
+// volver a encolar el mismo CSV ni reabrir el diálogo. La huella
+// incluye el nombre: una exportación nueva lleva timestamp en el
+// nombre, así que compartir de verdad un CSV nuevo no queda bloqueado.
+const RESOLVED_CONTENT_KEY_TTL_MS = 5 * 60_000;
 
 export type PendingSharedCsv = {
   uri: string;
@@ -36,6 +43,70 @@ export function sharedCsvContentKey(name: string, csvText: string): string {
   return `${name}|${csvText.length}|${(hash >>> 0).toString(16)}`;
 }
 
+export type EnqueueSharedCsvResult = {
+  pending: PendingSharedCsv | null;
+  // true si el CSV ya se resolvió (importado/cancelado) hace menos
+  // del TTL del tombstone: es una re-emisión resucitada y no debe
+  // mostrarse diálogo.
+  alreadyResolved: boolean;
+};
+
+// Mutex: encolados concurrentes (OnNewIntent + refresh casi a la vez)
+// leían el mismo "previous" y creaban dos pendientes con URIs
+// distintas; el segundo diálogo salía tras resolver el primero.
+// enqueue y clear se serializan en la misma cadena para que el
+// tombstone registrado al resolver se vea antes de re-encolar.
+let queueChain: Promise<unknown> = Promise.resolve();
+
+function serializeQueueOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = queueChain.then(operation, operation);
+  queueChain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
+type ResolvedContentKey = { key: string; at: number };
+
+async function loadResolvedContentKeys(): Promise<ResolvedContentKey[]> {
+  try {
+    const stored = await AsyncStorage.getItem(OCR_SHARED_CSV_RESOLVED_KEY);
+    if (!stored) return [];
+    const parsed = JSON.parse(stored) as ResolvedContentKey[];
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter(
+      (entry) =>
+        entry &&
+        typeof entry.key === "string" &&
+        typeof entry.at === "number" &&
+        now - entry.at <= RESOLVED_CONTENT_KEY_TTL_MS
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function rememberResolvedContentKey(contentKey: string): Promise<void> {
+  try {
+    const resolved = await loadResolvedContentKeys();
+    const next = [
+      ...resolved.filter((entry) => entry.key !== contentKey),
+      { key: contentKey, at: Date.now() },
+    ];
+    await AsyncStorage.setItem(
+      OCR_SHARED_CSV_RESOLVED_KEY,
+      JSON.stringify(next)
+    );
+  } catch (error) {
+    console.warn(
+      "[OCR][CSV-DIAG] No se pudo registrar el tombstone del CSV resuelto:",
+      error
+    );
+  }
+}
+
 async function contentKeyForFile(
   name: string,
   uri: string
@@ -55,10 +126,17 @@ async function contentKeyForFile(
  *
  * Adaptado de lib/parking-ok-share-queue.ts de license-plate-detector.
  */
-export async function enqueueSharedCsv(file: {
+export function enqueueSharedCsv(file: {
   uri: string;
   name?: string | null;
-}): Promise<PendingSharedCsv> {
+}): Promise<EnqueueSharedCsvResult> {
+  return serializeQueueOperation(() => enqueueSharedCsvInternal(file));
+}
+
+async function enqueueSharedCsvInternal(file: {
+  uri: string;
+  name?: string | null;
+}): Promise<EnqueueSharedCsvResult> {
   if (!file.uri) {
     throw new Error("El Intent compartido no contiene una URI válida.");
   }
@@ -80,7 +158,7 @@ export async function enqueueSharedCsv(file: {
   }
 
   const contentKey = await contentKeyForFile(name, localUri);
-  const previous = await loadPendingSharedCsv();
+  const previous = await loadPendingSharedCsvInternal();
 
   // Mismo CSV ya pendiente (re-emisión en caliente): se conserva el
   // pendiente original y se descarta la copia recién hecha, en vez
@@ -94,7 +172,21 @@ export async function enqueueSharedCsv(file: {
       console.log(
         "[OCR][CSV-DIAG] Intent duplicado ignorado: el mismo CSV ya estaba en cola"
       );
-      return previous;
+      return { pending: previous, alreadyResolved: false };
+    }
+  }
+
+  // Sin pendiente igual pero resuelto hace poco: re-emisión
+  // resucitada del intent ya importado/cancelado. Se descarta la
+  // copia y se avisa con alreadyResolved para no mostrar diálogo.
+  if (contentKey) {
+    const resolved = await loadResolvedContentKeys();
+    if (resolved.some((entry) => entry.key === contentKey)) {
+      await removeTemporaryFile(localUri);
+      console.log(
+        "[OCR][CSV-DIAG] Intent resucitado ignorado: el CSV ya se resolvió (tombstone)"
+      );
+      return { pending: null, alreadyResolved: true };
     }
   }
 
@@ -114,10 +206,14 @@ export async function enqueueSharedCsv(file: {
     JSON.stringify(pending)
   );
 
-  return pending;
+  return { pending, alreadyResolved: false };
 }
 
-export async function loadPendingSharedCsv(): Promise<PendingSharedCsv | null> {
+export function loadPendingSharedCsv(): Promise<PendingSharedCsv | null> {
+  return loadPendingSharedCsvInternal();
+}
+
+async function loadPendingSharedCsvInternal(): Promise<PendingSharedCsv | null> {
   const stored = await AsyncStorage.getItem(OCR_SHARED_CSV_QUEUE_KEY);
 
   if (!stored) {
@@ -146,12 +242,43 @@ export async function loadPendingSharedCsv(): Promise<PendingSharedCsv | null> {
   }
 }
 
-export async function clearPendingSharedCsv(): Promise<void> {
-  const pending = await loadPendingSharedCsv();
+export function clearPendingSharedCsv(): Promise<void> {
+  // Serializado con enqueue: el tombstone debe quedar registrado
+  // antes de que una re-emisión concurrente intente re-encolar.
+  return serializeQueueOperation(clearPendingSharedCsvInternal);
+}
+
+async function clearPendingSharedCsvInternal(): Promise<void> {
+  // Huella desde el JSON crudo: si el temporal ya no existe,
+  // loadPendingSharedCsvInternal devuelve null y se perdería el
+  // tombstone justo cuando más falta hace.
+  let storedContentKey: string | null = null;
+  try {
+    const stored = await AsyncStorage.getItem(OCR_SHARED_CSV_QUEUE_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored) as PendingSharedCsv;
+      storedContentKey = parsed?.contentKey ?? null;
+    }
+  } catch {
+    storedContentKey = null;
+  }
+  const pending = await loadPendingSharedCsvInternal();
   await AsyncStorage.removeItem(OCR_SHARED_CSV_QUEUE_KEY);
 
   if (pending) {
+    // Tombstone antes de borrar el temporal: la huella puede
+    // necesitar leerse del archivo si la entrada es antigua y no
+    // trae contentKey.
+    const contentKey =
+      pending.contentKey ??
+      storedContentKey ??
+      (await contentKeyForFile(pending.name, pending.uri));
+    if (contentKey) {
+      await rememberResolvedContentKey(contentKey);
+    }
     await removeTemporaryFile(pending.uri);
+  } else if (storedContentKey) {
+    await rememberResolvedContentKey(storedContentKey);
   }
 }
 

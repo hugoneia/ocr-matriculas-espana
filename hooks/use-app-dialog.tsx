@@ -25,6 +25,13 @@ export interface AppDialogButton {
 }
 
 export interface AppDialogConfig {
+  /**
+   * Identificador opcional anti-duplicado: si ya hay un diálogo
+   * visible o en cola con el mismo id, el nuevo se descarta. Lo usa
+   * el diálogo de CSV compartido, que podía encolarse dos veces por
+   * re-emisiones del mismo intent en caliente.
+   */
+  id?: string;
   title: string;
   message: string;
   type?: AppDialogType;
@@ -72,6 +79,17 @@ export function AppDialogProvider({
           ? config.buttons
           : [{ text: "Aceptar" }],
       };
+      if (
+        normalized.id &&
+        (dialogRef.current?.id === normalized.id ||
+          queueRef.current.some((queued) => queued.id === normalized.id))
+      ) {
+        console.log(
+          "[OCR][DIALOG-DIAG] diálogo duplicado ignorado:",
+          normalized.id
+        );
+        return;
+      }
       if (dialogRef.current) {
         queueRef.current.push(normalized);
         return;

@@ -73,7 +73,10 @@ export async function redirectSystemPath({
         reason,
         // El resultado de un deep-link conocido puede llevar query
         // (callback OAuth): solo se registra la ruta, sin sufijo.
-        result: result.split(/[?#]/)[0],
+        // result puede ser null (share/root/desconocida): split sobre
+        // null lanzaba y el catch registraba un console.error espurio
+        // en cada arranque/reactivación, aunque se devolvía null igual.
+        result: result?.split(/[?#]/)[0] ?? null,
         initial,
       });
       return result;
