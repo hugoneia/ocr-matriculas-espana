@@ -92,6 +92,13 @@ const config: ExpoConfig = {
   },
   plugins: [
     "expo-router",
+    // singleTask en MainActivity vía plugin propio (mismo que LPD):
+    // sin launchMode, compartir un CSV a OCR ya en ejecución apilaba
+    // una segunda MainActivity sobre la tarea de la otra app ("dos
+    // copias") y al volver atrás podía cerrar la app. La clave
+    // android.activityLaunchMode no existe en Expo y se ignoraría
+    // (ver plugins/with-main-activity-single-task.js).
+    "./plugins/with-main-activity-single-task",
     "./plugins/with-safe-share-intent",
     [
       "expo-share-intent",

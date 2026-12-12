@@ -1,6 +1,6 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Stack } from "expo-router";
+import { Stack, usePathname, useRootNavigationState } from "expo-router";
 import { DeviceEventEmitter } from "react-native";
 import { useShareIntentContext } from "expo-share-intent";
 
@@ -39,7 +39,27 @@ export const unstable_settings = {
   anchor: "(tabs)",
 };
 
+let rootLayoutInstanceCounter = 0;
+
 function RootLayoutContent() {
+  const pathname = usePathname();
+  const rootNavigationState = useRootNavigationState();
+
+  // Log discriminante para logcat release: confirma que el navegador
+  // raíz llegó a tener clave y con qué ruta. Si el crash "Attempted
+  // to navigate before mounting the Root Layout" volviera, la
+  // ausencia de esta línea tras "RootLayout montado" señalaría que
+  // Router intentó navegar antes de montar el Stack.
+  const rootReadyLoggedRef = useRef(false);
+  useEffect(() => {
+    if (rootReadyLoggedRef.current || !rootNavigationState?.key) return;
+    rootReadyLoggedRef.current = true;
+    console.log("[OCR][NAV-DIAG] Navegador raíz listo", {
+      pathname,
+      routes: rootNavigationState.routes?.map((route) => route.name) ?? null,
+    });
+  }, [pathname, rootNavigationState]);
+
   const { isReady, hasShareIntent, shareIntent, error: shareIntentError, resetShareIntent } = useShareIntentContext();
   const { dialog, showDialog, closeDialog } = useAppDialog();
   const [pendingCsv, setPendingCsv] = useState<PendingSharedCsv | null>(null);
@@ -318,6 +338,29 @@ function RootLayoutContent() {
 
 
 export default function RootLayout() {
+  const instanceIdRef = useRef<number | null>(null);
+
+  if (instanceIdRef.current === null) {
+    rootLayoutInstanceCounter += 1;
+    instanceIdRef.current = rootLayoutInstanceCounter;
+  }
+
+  const instanceId = instanceIdRef.current;
+
+  // Sin __DEV__: en logcat release, dos "RootLayout montado" sin
+  // desmontaje intermedio delatarían dos actividades apiladas
+  // ("dos copias", el síntoma previo a singleTask), y un montado sin
+  // "Navegador raíz listo" posterior señalaría navegación antes de
+  // montar el Stack. El Stack de RootLayoutContent se renderiza
+  // desde el primer render, sin puertas condicionales.
+  useEffect(() => {
+    console.log("[OCR][NAV-DIAG] RootLayout montado", { instanceId });
+
+    return () => {
+      console.log("[OCR][NAV-DIAG] RootLayout desmontado", { instanceId });
+    };
+  }, [instanceId]);
+
   return (
     <ShareIntentProvider options={{ resetOnBackground: false }}>
       <AppDialogProvider>
