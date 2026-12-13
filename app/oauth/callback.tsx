@@ -2,13 +2,15 @@ import { ThemedView } from "@/components/themed-view";
 import * as Api from "@/lib/_core/api";
 import * as Auth from "@/lib/_core/auth";
 import * as Linking from "expo-linking";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useNavigationContainerRef, useRouter } from "expo-router";
+import { runWhenRootNavigationReady } from "@/lib/safe-navigation";
 import { useEffect, useState } from "react";
 import { ActivityIndicator, Text } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 export default function OAuthCallback() {
   const router = useRouter();
+  const rootNavigationRef = useNavigationContainerRef();
   const params = useLocalSearchParams<{
     code?: string;
     state?: string;
@@ -20,6 +22,26 @@ export default function OAuthCallback() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    // Única navegación programática de la app. Antes era un setTimeout
+    // sin limpieza: si la pantalla se desmontaba o la raíz se remontaba
+    // en caliente durante ese segundo, router.replace se encolaba
+    // contra un navegador aún no listo y expo-router lanzaba
+    // "Attempted to navigate before mounting the Root Layout". Ahora
+    // el timer se cancela al desmontar y la navegación pasa por la
+    // guarda global (lib/safe-navigation.ts).
+    let redirectTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelPendingRedirect: (() => void) | null = null;
+    const scheduleRedirectToTabs = (origin: string) => {
+      redirectTimer = setTimeout(() => {
+        cancelPendingRedirect = runWhenRootNavigationReady(
+          rootNavigationRef,
+          origin,
+          () => router.replace("/(tabs)"),
+          "oauth-callback-redirect"
+        );
+      }, 1000);
+    };
+
     const handleCallback = async () => {
       console.log("[OAuth] Callback handler triggered");
       console.log("[OAuth] Params received:", {
@@ -61,9 +83,7 @@ export default function OAuthCallback() {
 
           setStatus("success");
           console.log("[OAuth] Web authentication successful, redirecting to home...");
-          setTimeout(() => {
-            router.replace("/(tabs)");
-          }, 1000);
+          scheduleRedirectToTabs("oauth/callback:sessionToken-params");
           return;
         }
 
@@ -158,9 +178,7 @@ export default function OAuthCallback() {
           // No need to fetch from API
           setStatus("success");
           console.log("[OAuth] Redirecting to home...");
-          setTimeout(() => {
-            router.replace("/(tabs)");
-          }, 1000);
+          scheduleRedirectToTabs("oauth/callback:sessionToken-url");
           return;
         }
 
@@ -213,10 +231,7 @@ export default function OAuthCallback() {
           console.log("[OAuth] Authentication successful, redirecting to home...");
 
           // Redirect to home after a short delay
-          setTimeout(() => {
-            console.log("[OAuth] Executing redirect...");
-            router.replace("/(tabs)");
-          }, 1000);
+          scheduleRedirectToTabs("oauth/callback:code-exchange");
         } else {
           console.error("[OAuth] No session token in result:", result);
           setStatus("error");
@@ -232,7 +247,12 @@ export default function OAuthCallback() {
     };
 
     handleCallback();
-  }, [params.code, params.state, params.error, params.sessionToken, params.user, router]);
+
+    return () => {
+      if (redirectTimer !== null) clearTimeout(redirectTimer);
+      cancelPendingRedirect?.();
+    };
+  }, [params.code, params.state, params.error, params.sessionToken, params.user, router, rootNavigationRef]);
 
   return (
     <SafeAreaView className="flex-1" edges={["top", "bottom", "left", "right"]}>

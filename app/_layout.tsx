@@ -1,6 +1,6 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Stack, usePathname, useRootNavigationState } from "expo-router";
+import { Stack, useNavigationContainerRef, usePathname } from "expo-router";
 import { BackHandler, DeviceEventEmitter } from "react-native";
 import { ShareIntentModule, useShareIntentContext } from "expo-share-intent";
 
@@ -50,22 +50,38 @@ let rootLayoutInstanceCounter = 0;
 
 function RootLayoutContent({ instanceId }: { instanceId: number }) {
   const pathname = usePathname();
-  const rootNavigationState = useRootNavigationState();
+  const rootNavigationRef = useNavigationContainerRef();
+  const pathnameForReadyLogRef = useRef(pathname);
+  pathnameForReadyLogRef.current = pathname;
 
   // Log discriminante para logcat release: confirma que el navegador
-  // raíz llegó a tener clave y con qué ruta. Si el crash "Attempted
-  // to navigate before mounting the Root Layout" volviera, la
-  // ausencia de esta línea tras "RootLayout montado" señalaría que
-  // Router intentó navegar antes de montar el Stack.
-  const rootReadyLoggedRef = useRef(false);
+  // raíz quedó listo (isReady() en vivo sobre el ref del contenedor,
+  // la misma señal que usa assertIsReady de expo-router) y con qué
+  // ruta. useRootNavigationState() no sirve aquí: es una foto sin
+  // suscripción y puede no reflejar el momento en que la raíz queda
+  // lista. Si el crash "Attempted to navigate before mounting the
+  // Root Layout" volviera, la ausencia de esta línea tras
+  // "RootLayout montado" señalaría navegación antes de montar el
+  // Stack, y los logs de lib/safe-navigation.ts dirían su origen.
   useEffect(() => {
-    if (rootReadyLoggedRef.current || !rootNavigationState?.key) return;
-    rootReadyLoggedRef.current = true;
-    console.log("[OCR][NAV-DIAG] Navegador raíz listo", {
-      pathname,
-      routes: rootNavigationState.routes?.map((route) => route.name) ?? null,
-    });
-  }, [pathname, rootNavigationState]);
+    let logged = false;
+    const logIfReady = () => {
+      if (logged || !rootNavigationRef.isReady()) return;
+      logged = true;
+      console.log("[OCR][NAV-DIAG] Navegador raíz listo", {
+        instanceId,
+        pathname: pathnameForReadyLogRef.current,
+        routes:
+          rootNavigationRef
+            .getRootState()
+            ?.routes?.map((route) => route.name) ?? null,
+      });
+    };
+    logIfReady();
+    if (logged) return;
+    const unsubscribe = rootNavigationRef.addListener("state", logIfReady);
+    return unsubscribe;
+  }, [instanceId, rootNavigationRef]);
 
   const { isReady, hasShareIntent, shareIntent, error: shareIntentError, resetShareIntent } = useShareIntentContext();
   const { dialog, closeDialog } = useAppDialog();

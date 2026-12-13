@@ -20,7 +20,10 @@ import { getShareExtensionKey } from "expo-share-intent";
  * nunca desde esta ruta, y el arranque en frío ya cae en `(tabs)` por
  * el anchor de `unstable_settings`. Por eso el intent compartido y la
  * URI raíz se ignoran devolviendo "" siempre, también con
- * `initial === true`. Cualquier URL desconocida también se ignora en
+ * `initial === true` (antes se devolvía null: en caliente ambos son
+ * falsy y no navegan, pero en el arranque "" resuelve el estado
+ * inicial a la raíz `(tabs)` en vez de dejarlo sin definir, igual que
+ * en LPD). Cualquier URL desconocida también se ignora en
  * vez de devolverse tal cual, para que Router no reconstruya el
  * estado de navegación ni resuelva el anchor.
  */
@@ -68,15 +71,12 @@ export async function redirectSystemPath({
   // si vuelve el crash de navegación al montar.
   console.log("[OCR][NAV-DIAG] redirectSystemPath entrada", { initial });
   try {
-    const traceResult = (reason: string, result: string | null) => {
+    const traceResult = (reason: string, result: string) => {
       console.log("[OCR][NAV-DIAG] redirectSystemPath resultado", {
         reason,
         // El resultado de un deep-link conocido puede llevar query
         // (callback OAuth): solo se registra la ruta, sin sufijo.
-        // result puede ser null (share/root/desconocida): split sobre
-        // null lanzaba y el catch registraba un console.error espurio
-        // en cada arranque/reactivación, aunque se devolvía null igual.
-        result: result?.split(/[?#]/)[0] ?? null,
+        result: result.split(/[?#]/)[0],
         initial,
       });
       return result;
@@ -93,20 +93,20 @@ export async function redirectSystemPath({
     if (isShareExtensionUri) {
       // La extensión iOS está deshabilitada (disableIOS), pero se
       // conserva el caso sin navegar, como en LPD.
-      return traceResult("share-extension", null);
+      return traceResult("share-extension", "");
     }
 
     if (isGenericRootUri) {
-      return traceResult("generic-root-uri", null);
+      return traceResult("generic-root-uri", "");
     }
 
     if (knownDeepLinkPath !== null) {
       return traceResult("deep-link", knownDeepLinkPath);
     }
 
-    return traceResult("unknown-url", null);
+    return traceResult("unknown-url", "");
   } catch (error) {
     console.error("[OCR][NAV-DIAG] Error procesando native-intent", error);
-    return null;
+    return "";
   }
 }
