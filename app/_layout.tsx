@@ -1,7 +1,7 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack, useNavigationContainerRef, usePathname } from "expo-router";
-import { BackHandler, DeviceEventEmitter } from "react-native";
+import { BackHandler, DeviceEventEmitter, Text, View } from "react-native";
 import { ShareIntentModule, useShareIntentContext } from "expo-share-intent";
 
 import { ShareIntentProvider } from "expo-share-intent";
@@ -38,6 +38,10 @@ import {
   type AppDialogConfig,
 } from "@/hooks/use-app-dialog";
 import { AppDialogOverlay } from "@/components/app-dialog-overlay";
+import {
+  DEFAULT_SCANNER_SETTINGS,
+  loadScannerSettings,
+} from "@/lib/scanner-settings";
 
 const DEFAULT_WEB_INSETS: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 const DEFAULT_WEB_FRAME: Rect = { x: 0, y: 0, width: 0, height: 0 };
@@ -89,8 +93,10 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
   // derivado de este estado. Sin claves anti-duplicado en la UI ni
   // showDialog imperativo para importar: si el hueco está vacío no
   // hay diálogo, y mostrarlo dos veces es imposible por construcción.
-  // La deduplicación (pendiente/resuelto/busy) vive en la cola, por
-  // huella de contenido sin nombre.
+  // La deduplicación (pendiente/importando/busy) vive en la cola,
+  // por huella de contenido sin nombre. Sin memoria de resueltos:
+  // reexportar el mismo CSV vuelve a ofrecer diálogo, y toda
+  // supresión que quede se explica con toast, nunca en silencio.
   const [pendingCsv, setPendingCsv] = useState<PendingSharedCsv | null>(null);
   // Datos del diálogo de confirmación para el pendiente actual; el
   // diálogo solo se deriva cuando corresponden al mismo id.
@@ -108,6 +114,38 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
     type: "success" | "warning" | "error";
   } | null>(null);
   const shareBusyRef = useRef(false);
+  // Toast explicativo cuando un CSV compartido no ofrece diálogo
+  // (duplicado pendiente/importando, hueco ocupado, ilegible): el
+  // usuario debe saber qué ocurre y que no parezca que no funciona.
+  // Mismo estilo que el toast estándar de Cámara (naranja warning
+  // #FF9500, nunca rojo: el rojo es solo para matrículas con
+  // registro) y misma duración configurada del toast estándar.
+  const [shareToast, setShareToast] = useState<{
+    id: number;
+    message: string;
+  } | null>(null);
+  const shareToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const showShareToast = useCallback((message: string) => {
+    if (shareToastTimeoutRef.current) {
+      clearTimeout(shareToastTimeoutRef.current);
+    }
+    const toastId = Date.now();
+    setShareToast({ id: toastId, message });
+    void loadScannerSettings()
+      .catch(() => DEFAULT_SCANNER_SETTINGS)
+      .then((settings) => {
+        const duration = Math.round(
+          settings.standardToastDurationSeconds * 1_000
+        );
+        shareToastTimeoutRef.current = setTimeout(() => {
+          setShareToast((current) =>
+            current?.id === toastId ? null : current
+          );
+        }, duration);
+      });
+  }, []);
   const shareResultRef = useRef(shareResult);
   shareResultRef.current = shareResult;
   // Retorno en un atras tras importar por share (espejo de LPD):
@@ -169,11 +207,10 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
 
   // Única vía de entrada: el intent se ofrece a la cola, que copia
   // el CSV a caché propia y decide (offered / duplicate-pending /
-  // already-resolved / busy / missing). Este efecto no espera a
+  // duplicate-importing / busy / missing). Este efecto no espera a
   // navegación ni a ningún otro estado, y no muestra diálogos: el
-  // diálogo se deriva de pendingCsv más abajo. Una re-emisión en
-  // foreground entra por aquí igual y deduplica contra el hueco y
-  // lastResolved, sin re-presentar nada.
+  // diálogo se deriva de pendingCsv más abajo. Si no se ofrece
+  // diálogo, un toast explica por qué; nunca silencio.
   useEffect(() => {
     if (!hasShareIntent || !isReady) return;
 
@@ -191,6 +228,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
       console.log(
         `[OCR][SHARE] id=- inst=${instanceId} src=intent decision=no-csv`
       );
+      showShareToast("El archivo compartido no es un CSV");
       return;
     }
 
@@ -212,14 +250,24 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
             current?.id === offered.id ? current : offered
           );
         }
-        // already-resolved / busy / missing: silencio. Sin diálogo
-        // de error y sin tocar el pendiente que ya hubiera en
-        // pantalla (busy) ni rearmar el retorno.
+        // Toda supresión se explica con toast, nunca silencio, y
+        // sin tocar el pendiente que ya hubiera en pantalla ni
+        // rearmar el retorno.
+        if (result.decision === "duplicate-pending") {
+          showShareToast("Este CSV ya está pendiente de importar");
+        } else if (result.decision === "duplicate-importing") {
+          showShareToast("Este CSV ya se está importando");
+        } else if (result.decision === "busy") {
+          showShareToast("Ya hay otro CSV pendiente de importar");
+        } else if (result.decision === "missing") {
+          showShareToast("No se pudo leer el CSV compartido");
+        }
       } catch (error) {
         console.error(
           `[OCR][SHARE] id=- inst=${instanceId} src=intent decision=error`,
           error
         );
+        showShareToast("No se pudo procesar el CSV compartido");
       }
     })();
   }, [
@@ -229,6 +277,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
     shareIntentError,
     resetShareIntent,
     instanceId,
+    showShareToast,
   ]);
 
   // Recuperación solo al montar: si la app se cerró tras encolar el
@@ -296,7 +345,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
   const handleCancelSharedCsv = (target: PendingSharedCsv) => {
     // Limpiar el espejo ya: el diálogo derivado desaparece al
     // instante y un doble toque no puede resolver dos veces (la
-    // segunda resolución es already-resolved en la cola).
+    // segunda resolución es not-found en la cola).
     setPendingCsv((current) => (current?.id === target.id ? null : current));
     setSharePrompt((current) => (current?.id === target.id ? null : current));
     void (async () => {
@@ -311,17 +360,19 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
     setSharePrompt((current) => (current?.id === target.id ? null : current));
     shareBusyRef.current = true;
     try {
-      // Reclamar vacía el hueco y registra lastResolved antes de
-      // importar: mostrar e importar son idempotentes aunque el
-      // intent se re-emita o el layout se remonte durante el proceso.
+      // Reclamar vacía el hueco y marca la importación en curso:
+      // mostrar e importar son idempotentes aunque el intent se
+      // re-emita o el layout se remonte durante el proceso.
       const claim = await claimSharedCsv(target, {
         src: "dialog",
         inst: instanceId,
       });
       if (claim.status !== "claimed") {
-        // missing: el fichero ya no está; silencio, sin diálogo de
-        // error. busy/already-resolved: otra importación manda.
+        // missing: el fichero ya no está; toast explicativo, sin
+        // diálogo de error. busy/not-found: otra importación manda
+        // o un doble toque; el resultado de la primera ya avisa.
         if (claim.status === "missing") {
+          showShareToast("No se pudo leer el CSV compartido");
           resetShareIntent();
           armShareReturn();
         }
@@ -351,7 +402,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
           );
         }
       } catch (error) {
-        // Fichero borrado entre el claim y la importación: silencio.
+        // Fichero borrado entre el claim y la importación: toast.
         if (await sharedCsvFileExists(claim.pending.uri)) {
           console.error(
             `[OCR][SHARE] id=${target.id.split("-").pop()} inst=${instanceId} src=dialog decision=import-error`,
@@ -367,6 +418,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
           console.log(
             `[OCR][SHARE] id=${target.id.split("-").pop()} inst=${instanceId} src=dialog decision=missing`
           );
+          showShareToast("No se pudo leer el CSV compartido");
         }
       } finally {
         await finishClaimedSharedCsv(claim.pending, {
@@ -493,6 +545,33 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
                   }
             }
           />
+          {shareToast && (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                top: 58,
+                alignSelf: "center",
+                maxWidth: "86%",
+                paddingVertical: 10,
+                paddingHorizontal: 20,
+                borderRadius: 20,
+                zIndex: 100,
+                backgroundColor: "#FF9500",
+              }}
+            >
+              <Text
+                style={{
+                  color: "white",
+                  fontSize: 16,
+                  fontWeight: "bold",
+                  textAlign: "center",
+                }}
+              >
+                {shareToast.message}
+              </Text>
+            </View>
+          )}
           <StatusBar style="auto" />
         </QueryClientProvider>
       </trpc.Provider>

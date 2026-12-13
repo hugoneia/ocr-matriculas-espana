@@ -82,7 +82,7 @@ describe("offerSharedCsv: deduplicación por contenido", () => {
     expect(second.pending?.uri).toBe(first.pending?.uri);
   });
 
-  it("nombre nulo y URI distinta tras resolver es already-resolved", async () => {
+  it("tras resolver, el mismo contenido vuelve a ofrecerse (sin ventana de 5 min)", async () => {
     const queue = await loadQueue();
     stores.files.set("content://a/uno.csv", CSV_A);
     stores.files.set("content://b/sin-nombre", CSV_A);
@@ -93,13 +93,17 @@ describe("offerSharedCsv: deduplicación por contenido", () => {
     });
     await queue.resolveSharedCsv(first.pending!);
 
+    // Reexportar el mismo CSV justo después: diálogo otra vez, no
+    // supresión silenciosa.
     const again = await queue.offerSharedCsv({
       uri: "content://b/sin-nombre",
       name: null,
     });
-    expect(again.decision).toBe("already-resolved");
-    expect(again.pending).toBeNull();
-    expect((await queue.recoverPendingSharedCsv()).decision).toBe("empty");
+    expect(again.decision).toBe("offered");
+    expect(again.pending?.id).toBe(first.pending?.id);
+    expect((await queue.recoverPendingSharedCsv()).pending?.id).toBe(
+      first.pending?.id
+    );
   });
 
   it("con el hueco ocupado, un CSV distinto es busy y no se encola", async () => {
@@ -143,18 +147,23 @@ describe("claim/resolve idempotentes", () => {
     expect(
       (await queue.offerSharedCsv({ uri: "content://b.csv" })).decision
     ).toBe("busy");
-    // El mismo contenido re-emitido: ya resuelto.
+    // El mismo contenido re-emitido durante la importación:
+    // duplicate-importing (la UI lo explica con toast).
     expect(
       (await queue.offerSharedCsv({ uri: "content://a.csv" })).decision
-    ).toBe("already-resolved");
+    ).toBe("duplicate-importing");
 
     await queue.finishClaimedSharedCsv(claim.pending!);
     expect((await queue.claimSharedCsv(offered.pending!)).status).toBe(
-      "already-resolved"
+      "not-found"
     );
     expect((await queue.resolveSharedCsv(offered.pending!)).status).toBe(
-      "already-resolved"
+      "not-found"
     );
+    // Y compartirlo otra vez tras importar vuelve a ofrecer diálogo.
+    expect(
+      (await queue.offerSharedCsv({ uri: "content://a.csv" })).decision
+    ).toBe("offered");
   });
 
   it("resolver dos veces es idempotente y no toca otro pendiente", async () => {
@@ -165,21 +174,21 @@ describe("claim/resolve idempotentes", () => {
     const a = await queue.offerSharedCsv({ uri: "content://a.csv" });
     expect((await queue.resolveSharedCsv(a.pending!)).status).toBe("resolved");
     expect((await queue.resolveSharedCsv(a.pending!)).status).toBe(
-      "already-resolved"
+      "not-found"
     );
 
     const b = await queue.offerSharedCsv({ uri: "content://b.csv" });
     expect(b.decision).toBe("offered");
     // Un resolve tardío de A no borra el pendiente B.
     expect((await queue.resolveSharedCsv(a.pending!)).status).toBe(
-      "already-resolved"
+      "not-found"
     );
     expect((await queue.recoverPendingSharedCsv()).pending?.id).toBe(
       b.pending?.id
     );
   });
 
-  it("fichero borrado: claim y recover devuelven missing en silencio", async () => {
+  it("fichero borrado: claim y recover devuelven missing", async () => {
     const queue = await loadQueue();
     stores.files.set("content://a.csv", CSV_A);
     const offered = await queue.offerSharedCsv({ uri: "content://a.csv" });
@@ -188,10 +197,11 @@ describe("claim/resolve idempotentes", () => {
     const claim = await queue.claimSharedCsv(offered.pending!);
     expect(claim.status).toBe("missing");
     expect((await queue.recoverPendingSharedCsv()).decision).toBe("empty");
-    // Y la re-emisión del mismo contenido no resucita el diálogo.
+    // Sin memoria de resueltos: si el usuario lo comparte otra vez
+    // desde el origen, se ofrece de nuevo.
     expect(
       (await queue.offerSharedCsv({ uri: "content://a.csv" })).decision
-    ).toBe("already-resolved");
+    ).toBe("offered");
   });
 
   it("fichero borrado antes de recuperar: missing y hueco libre para otro CSV", async () => {
@@ -209,7 +219,7 @@ describe("claim/resolve idempotentes", () => {
 });
 
 describe("remount / reinicio JS", () => {
-  it("el pendiente se recupera una vez y tras resolver no resucita", async () => {
+  it("el pendiente se recupera una vez y tras resolver puede volver a ofrecerse", async () => {
     let queue = await loadQueue();
     stores.files.set("content://a.csv", CSV_A);
     const offered = await queue.offerSharedCsv({ uri: "content://a.csv" });
@@ -224,7 +234,8 @@ describe("remount / reinicio JS", () => {
 
     queue = await loadQueue();
     expect((await queue.recoverPendingSharedCsv()).decision).toBe("empty");
-    // Re-emisión tras el remount, con otro nombre: already-resolved.
+    // Compartir el mismo contenido tras el remount, con otro
+    // nombre: se ofrece otra vez, sin ventana de deduplicación.
     stores.files.set("content://otra.csv", CSV_A);
     expect(
       (
@@ -233,29 +244,12 @@ describe("remount / reinicio JS", () => {
           name: "otra.csv",
         })
       ).decision
-    ).toBe("already-resolved");
-  });
-
-  it("lastResolved caduca a los 5 minutos y el mismo CSV puede volver", async () => {
-    const queue = await loadQueue();
-    stores.files.set("content://a.csv", CSV_A);
-    const offered = await queue.offerSharedCsv({ uri: "content://a.csv" });
-    await queue.resolveSharedCsv(offered.pending!);
-
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(Date.now() + 5 * 60_000 + 1);
-      expect(
-        (await queue.offerSharedCsv({ uri: "content://a.csv" })).decision
-      ).toBe("offered");
-    } finally {
-      vi.useRealTimers();
-    }
+    ).toBe("offered");
   });
 });
 
 describe("migración del registro antiguo", () => {
-  it("la lista antigua de tombstones (con nombre) bloquea el mismo contenido", async () => {
+  it("la lista antigua de tombstones ya no bloquea y se borra", async () => {
     const queue = await loadQueue();
     const id = queue.sharedCsvContentId(CSV_A);
     const [length, hash] = id.split("-");
@@ -271,13 +265,34 @@ describe("migración del registro antiguo", () => {
       uri: "content://nuevo-nombre.csv",
       name: "nuevo-nombre.csv",
     });
-    expect(result.decision).toBe("already-resolved");
-    // La clave antigua se ha migrado al registro único y borrado.
+    expect(result.decision).toBe("offered");
+    expect(result.pending?.id).toBe(id);
+    // La clave antigua se ha borrado y el registro no guarda
+    // memoria de resueltos.
     expect(stores.asyncStorage.has("ocr_shared_csv_resolved_keys")).toBe(false);
     const record = JSON.parse(
       stores.asyncStorage.get(queue.SHARE_CSV_SLOT_STORAGE_KEY)!
     );
-    expect(record.lastResolved.id).toBe(id);
-    expect(record.pending).toBeNull();
+    expect(record.lastResolved).toBeUndefined();
+    expect(record.pending.id).toBe(id);
+  });
+});
+
+describe("registro anterior con lastResolved", () => {
+  it("un lastResolved guardado por la versión anterior no suprime el diálogo", async () => {
+    const queue = await loadQueue();
+    const id = queue.sharedCsvContentId(CSV_A);
+    stores.asyncStorage.set(
+      queue.SHARE_CSV_SLOT_STORAGE_KEY,
+      JSON.stringify({ pending: null, lastResolved: { id, at: Date.now() } })
+    );
+    stores.files.set("content://a.csv", CSV_A);
+
+    const result = await queue.offerSharedCsv({ uri: "content://a.csv" });
+    expect(result.decision).toBe("offered");
+    const record = JSON.parse(
+      stores.asyncStorage.get(queue.SHARE_CSV_SLOT_STORAGE_KEY)!
+    );
+    expect(record.lastResolved).toBeUndefined();
   });
 });

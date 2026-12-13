@@ -363,16 +363,41 @@ function applyNotifyNullGuardPatch(source) {
 }
 
 
-// Redirección a la tarea propia (2026-12-13). Causa raíz probada con
-// bugreport: en el flujo chooser, el SEND llega sin FLAG_ACTIVITY_NEW_TASK
-// (con NEW_DOCUMENT|MULTIPLE_TASK|FORWARD_RESULT), así que Android crea
-// una segunda MainActivity DENTRO de la tarea de la app emisora pese a
-// launchMode singleTask: singleTask no impide una instancia intrusa en
-// tarea ajena cuando el intent no pide tarea nueva. Procesar en sitio
-// dejaba dos RootLayout vivos en el mismo proceso (mismo estado, dos
-// diálogos), el mapa nunca enfocaba en la intrusa y atrás revelaba la
-// emisora. La versión base que funcionaba reenviaba a la tarea propia;
-// se repone ese reenvío y se añade relanzamiento en frío sin tarea propia.
+// Redirección de la actividad intrusa a la raíz propia (diseño
+// final, 2026-12-13). Causa raíz probada con bugreport: el selector
+// de compartir entrega el ACTION_SEND dentro de la tarea emisora,
+// sin FLAG_ACTIVITY_NEW_TASK (con NEW_DOCUMENT|MULTIPLE_TASK|
+// FORWARD_RESULT), y Android crea una segunda MainActivity intrusa
+// dentro de esa tarea ajena pese a launchMode singleTask: singleTask
+// no impide una instancia en tarea ajena si el intent no pide tarea
+// nueva. Procesar en sitio dejaba dos RootLayout vivos en el mismo
+// proceso (mismo estado, diálogo pintado dos veces), el mapa muerto
+// en la intrusa y atrás revelando la emisora.
+//
+// Diseño: una sola vía, en caliente y en frío. La intrusa nunca
+// emite a JS ni sobrevive: relanza el intent explícito a su propio
+// componente con NEW_TASK|CLEAR_TOP|SINGLE_TOP y se cierra con
+// finish(). NEW_TASK busca la tarea de la propia afinidad (la de la
+// raíz superviviente, si existe; si no, crea una nueva): la intrusa
+// vive en la tarea emisora, de otra afinidad, así que CLEAR_TOP
+// limpia lo que haya sobre la raíz propia y el intent se entrega a
+// esa raíz como onNewIntent (SINGLE_TOP/singleTask), nunca a la
+// intrusa. En frío, la actividad creada es raíz de su tarea y
+// procesa una vez. Sin bucle: solo redirige la actividad no raíz
+// con share; la raíz procesa normal.
+//
+// No se usa ActivityManager.AppTask.startActivity(): probado en
+// bugreport que Android lo rechaza siempre cuando la raíz de la
+// tarea destino es la misma MainActivity singleTask (3/3), y el
+// plan B de procesar en sitio dejaba la intrusa zombi. Esa rama se
+// retiró; no reintroducirla.
+//
+// Permiso de lectura del CSV: el intent reenviado es copia del
+// original (conserva data/type/extras/ClipData), lleva
+// FLAG_GRANT_READ_URI_PERMISSION y además se concede el permiso
+// explícitamente con grantUriPermission para la URI de data,
+// EXTRA_STREAM y ClipData. El destino es el mismo paquete/UID, así
+// que el permiso concedido al compartir sobrevive al relanzamiento.
 function buildTaskRedirectBlock(indent) {
   const i = indent;
   const i2 = indent + "    ";
@@ -380,66 +405,54 @@ function buildTaskRedirectBlock(indent) {
   const i4 = indent + "            ";
   return [
     i + "if (activity != null && !activity.isTaskRoot && intent.type != null && (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE || intent.action == Intent.ACTION_VIEW)) {",
-    i2 + "// OCR_TASK_REDIRECT_20261213: actividad intrusa en tarea ajena.",
-    i2 + "// No emitir a JS aquí: reenviar a la tarea propia si existe o",
-    i2 + "// relanzar como raíz de tarea propia en frío, finish() y return.",
-    i2 + "// Solo share con type: un intent sin type (MAIN) no se redirige,",
-    i2 + "// y la raíz (isTaskRoot) procesa normal, sin bucle posible.",
-    i2 + "val existingTask = try {",
-    i3 + "val manager = activity.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager",
-    i3 + "manager?.appTasks?.firstOrNull { task ->",
-    i4 + "task.taskInfo.id != activity.taskId &&",
-    i4 + "    task.taskInfo.baseActivity?.packageName == activity.packageName &&",
-    i4 + "    task.taskInfo.baseActivity?.className == activity.javaClass.name",
+    i2 + "// OCR_TASK_REDIRECT_CLEAN_20261213: intrusa en tarea ajena.",
+    i2 + "// No emitir aquí: entregar a la raíz propia (existente o",
+    i2 + "// creada) con NEW_TASK|CLEAR_TOP|SINGLE_TOP y finish().",
+    i2 + "val forwardedIntent = Intent(intent).apply {",
+    i3 + "component = android.content.ComponentName(activity.packageName, activity.javaClass.name)",
+    i3 + "// Fuera los flags que ataban la instancia a la tarea",
+    i3 + "// emisora; dentro tarea propia y permiso de lectura.",
+    i3 + "flags = (flags and (Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_FORWARD_RESULT or Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP).inv()) or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION",
+    i2 + "}",
+    i2 + "// Conceder lectura explícita de las URIs compartidas para",
+    i2 + "// que el permiso sobreviva al relanzamiento a la raíz.",
+    i2 + "val sharedUris = mutableListOf<android.net.Uri>()",
+    i2 + "intent.data?.let { sharedUris.add(it) }",
+    i2 + "when (val stream = intent.extras?.get(Intent.EXTRA_STREAM)) {",
+    i3 + "is android.net.Uri -> sharedUris.add(stream)",
+    i3 + "is ArrayList<*> -> stream.filterIsInstance<android.net.Uri>().forEach { sharedUris.add(it) }",
+    i2 + "}",
+    i2 + "intent.clipData?.let { clip ->",
+    i3 + "for (index in 0 until clip.itemCount) {",
+    i4 + "clip.getItemAt(index).uri?.let { sharedUris.add(it) }",
     i3 + "}",
+    i2 + "}",
+    i2 + "for (uri in sharedUris) {",
+    i3 + "try {",
+    i4 + "activity.grantUriPermission(activity.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)",
+    i3 + "} catch (error: Exception) {",
+    i4 + 'Log.w("OCRShareIntent", "grantUriPermission fallo para URI compartida", error)',
+    i3 + "}",
+    i2 + "}",
+    i2 + "try {",
+    i3 + 'Log.i("OCRShareIntent", "decision=redirigir-a-raiz-propia origenTaskId=" + activity.taskId + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
+    i3 + "// Consumir singleton e intrusa sin emitir: la raíz emitirá",
+    i3 + "// una sola vez al recibir el intent (onNewIntent en",
+    i3 + "// caliente, onCreate/getShareIntent en frío).",
+    i3 + "ExpoShareIntentSingleton.intent = null",
+    i3 + "ExpoShareIntentSingleton.isPending = false",
+    i3 + "activity.setIntent(Intent())",
+    i3 + "activity.startActivity(forwardedIntent)",
+    i3 + "activity.finish()",
+    i3 + "return",
     i2 + "} catch (error: Exception) {",
-    i3 + 'Log.w("OCRShareIntent", "decision=sin-consulta-tareas origenTaskId=" + activity.taskId + " isTaskRoot=false", error)',
-    i3 + "null",
+    i3 + 'Log.e("OCRShareIntent", "decision=fallo-redirigir-a-raiz-propia origenTaskId=" + activity.taskId + " isTaskRoot=false", error)',
     i2 + "}",
-    i2 + "if (existingTask != null) {",
-    i3 + "val forwardedIntent = Intent(intent).apply {",
-    i4 + "component = android.content.ComponentName(activity.packageName, activity.javaClass.name)",
-    i4 + "flags = (flags and (Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK).inv()) or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP",
-    i3 + "}",
-    i3 + "try {",
-    i4 + 'Log.i("OCRShareIntent", "decision=reenviara-tarea-propia origenTaskId=" + activity.taskId + " destinoTaskId=" + existingTask.taskInfo.id + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
-    i4 + "// Consumir singleton e intrusa sin emitir: la raíz emitirá",
-    i4 + "// una sola vez al recibir el onNewIntent reenviado.",
-    i4 + "ExpoShareIntentSingleton.intent = null",
-    i4 + "ExpoShareIntentSingleton.isPending = false",
-    i4 + "activity.setIntent(Intent())",
-    i4 + "existingTask.startActivity(activity, forwardedIntent, null)",
-    i4 + "activity.finish()",
-    i4 + "return",
-    i3 + "} catch (error: Exception) {",
-    i4 + 'Log.e("OCRShareIntent", "decision=fallo-reenio-tarea-propia origenTaskId=" + activity.taskId + " destinoTaskId=" + existingTask.taskInfo.id + " isTaskRoot=false", error)',
-    i3 + "}",
-    i2 + "} else {",
-    i3 + "val relaunchedIntent = Intent(intent).apply {",
-    i4 + "component = android.content.ComponentName(activity.packageName, activity.javaClass.name)",
-    i4 + "// Frío sin tarea propia: raíz independiente. Fuera",
-    i4 + "// NEW_DOCUMENT|MULTIPLE_TASK|FORWARD_RESULT|PREVIOUS_IS_TOP",
-    i4 + "// que ataban la instancia a la tarea emisora; se conserva",
-    i4 + "// GRANT_READ_URI_PERMISSION y data/type/extras del CSV.",
-    i4 + "flags = (flags and (Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_FORWARD_RESULT or Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP).inv()) or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION",
-    i3 + "}",
-    i3 + "try {",
-    i4 + 'Log.i("OCRShareIntent", "decision=relanzar-raiz-propia origenTaskId=" + activity.taskId + " destinoTaskId=nueva isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
-    i4 + "// La raíz relanzada re-arma el singleton en su onCreate",
-    i4 + "// y procesa una vez; aquí no se emite nada.",
-    i4 + "ExpoShareIntentSingleton.intent = null",
-    i4 + "ExpoShareIntentSingleton.isPending = false",
-    i4 + "activity.setIntent(Intent())",
-    i4 + "activity.startActivity(relaunchedIntent)",
-    i4 + "activity.finish()",
-    i4 + "return",
-    i3 + "} catch (error: Exception) {",
-    i4 + 'Log.e("OCRShareIntent", "decision=fallo-relanzar-raiz-propia origenTaskId=" + activity.taskId + " isTaskRoot=false", error)',
-    i3 + "}",
-    i2 + "}",
-    i2 + "// Solo si reenvío y relanzamiento fallan: procesar en sitio",
-    i2 + "// antes que perder el CSV. No es el camino normal.",
-    i2 + 'Log.w("OCRShareIntent", "decision=procesar-en-sitio-tras-fallo-redireccion taskId=" + activity.taskId + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
+    i2 + "// Último recurso, solo si el lanzamiento ha fallado y no",
+    i2 + "// hay raíz ni forma de crearla: procesar en sitio antes",
+    i2 + "// que perder el CSV. No es un camino normal ni deja una",
+    i2 + "// segunda raíz conviviendo con la propia.",
+    i2 + 'Log.w("OCRShareIntent", "decision=procesar-en-sitio-ultimo-recurso taskId=" + activity.taskId + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
     i + "}",
   ].join("\n");
 }
@@ -448,6 +461,9 @@ function replaceNonRootBlockWithRedirect(source) {
   const conditions = [
     "if (!fromNewIntent && activity != null && !activity.isTaskRoot) {",
     "if (activity != null && !activity.isTaskRoot) {",
+    // Bloque de redirección anterior (con AppTask.startActivity):
+    // misma condición que el diseño final, se sustituye entero.
+    "if (activity != null && !activity.isTaskRoot && intent.type != null && (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE || intent.action == Intent.ACTION_VIEW)) {",
   ];
   const present = conditions.filter((c) => countText(source, c) > 0);
   if (present.length !== 1 || countText(source, present[0]) !== 1) {
@@ -497,18 +513,14 @@ function applySingletonIdentityPatch(source) {
 
 function validateTaskRedirectPatch(result) {
   const required = [
-    "OCR_TASK_REDIRECT_20261213",
+    "OCR_TASK_REDIRECT_CLEAN_20261213",
     "OCR_SINGLETON_IDENTITY_CLEAR",
-    "val existingTask = try {",
-    "task.taskInfo.baseActivity?.className == activity.javaClass.name",
     "val forwardedIntent = Intent(intent).apply {",
-    "existingTask.startActivity(activity, forwardedIntent, null)",
-    "val relaunchedIntent = Intent(intent).apply {",
-    "activity.startActivity(relaunchedIntent)",
+    "activity.startActivity(forwardedIntent)",
+    "activity.grantUriPermission(activity.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)",
     "Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION",
-    "decision=reenviara-tarea-propia",
-    "decision=relanzar-raiz-propia",
-    "decision=procesar-en-sitio-tras-fallo-redireccion",
+    "decision=redirigir-a-raiz-propia",
+    "decision=procesar-en-sitio-ultimo-recurso",
     "procesar-en-raiz",
     "if (ExpoShareIntentSingleton.intent === handledSingletonIntent)",
   ];
@@ -521,6 +533,12 @@ function validateTaskRedirectPatch(result) {
     "OCR_NON_ROOT_PROCESS_IN_PLACE",
     "OCR_PROCESS_IN_PLACE_NO_FORWARD",
     "OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK",
+    // Diseño anterior retirado: AppTask.startActivity() hacia la
+    // tarea propia lo rechaza Android siempre (bugreport 3/3).
+    "existingTask.startActivity",
+    "val existingTask",
+    "decision=reenviara-tarea-propia",
+    "decision=relanzar-raiz-propia",
     "se procesa el intent en sitio sin reenviar",
     "se procesa en sitio\"",
     ' + " stream=" + streamExtra',
@@ -530,8 +548,8 @@ function validateTaskRedirectPatch(result) {
       throw new Error("Parche de redirección incompleto: sigue presente " + token);
     }
   }
-  if (countText(result, "activity.finish()") < 2) {
-    throw new Error("Parche de redirección incompleto: finish() de la intrusa en reenvío y relanzamiento.");
+  if (countText(result, "activity.finish()") < 1) {
+    throw new Error("Parche de redirección incompleto: falta finish() de la intrusa.");
   }
   return true;
 }
@@ -546,11 +564,12 @@ function applyPatch(source) {
   const hotMarker = "OCR_NO_RELAUNCH_ON_NEW_INTENT";
 
   // Actividad no raíz = intrusa en tarea ajena (bugreport
-  // 2026-12-13: el chooser crea una segunda MainActivity dentro de
-  // la tarea emisora pese a singleTask, porque el SEND llega sin
-  // NEW_TASK). Procesar en sitio dejaba dos RootLayout y diálogo
-  // duplicado; se redirige a la tarea propia o se relanza raíz en
-  // frío, sin emitir en la intrusa. Ver buildTaskRedirectBlock.
+  // 2026-12-13: el selector crea una segunda MainActivity dentro
+  // de la tarea emisora pese a singleTask, porque el SEND llega
+  // sin NEW_TASK). Procesar en sitio dejaba dos RootLayout y
+  // diálogo duplicado; la intrusa entrega el intent a la raíz
+  // propia con NEW_TASK|CLEAR_TOP|SINGLE_TOP y se cierra, sin
+  // emitir. Ver buildTaskRedirectBlock.
   // El marcador OCR_NO_RELAUNCH_ON_NEW_INTENT se conserva solo como
   // señal de migración de versiones anteriores del parche.
 
@@ -599,9 +618,9 @@ function applyPatch(source) {
       result.includes("handleShareIntent(it, fromNewIntent = true)") &&
       result.includes(newIntentLogLine) &&
       result.includes(handleLogLine) &&
-      result.includes("OCR_TASK_REDIRECT_20261213") &&
-      result.includes("existingTask.startActivity(activity, forwardedIntent, null)") &&
-      result.includes("activity.startActivity(relaunchedIntent)") &&
+      result.includes("OCR_TASK_REDIRECT_CLEAN_20261213") &&
+      result.includes("activity.startActivity(forwardedIntent)") &&
+      !result.includes("existingTask.startActivity") &&
       !result.includes("OCR_PROCESS_IN_PLACE_NO_FORWARD") &&
       !result.includes("OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK") &&
       !result.includes("handleShareIntent(intent, fromNewIntent = true)");
@@ -612,10 +631,11 @@ function applyPatch(source) {
 
   if (result.includes(hotMarker)) {
     // Migración desde versiones anteriores: el bloque no raíz
-    // (reenvío antiguo, relanzamiento NEW_TASK a secas o proceso
-    // en sitio) se sustituye por la redirección a tarea propia,
-    // y los logs se actualizan con origen y decisión.
-    if (!result.includes("OCR_TASK_REDIRECT_20261213")) {
+    // (proceso en sitio, relanzamiento NEW_TASK a secas o la
+    // redirección con AppTask.startActivity) se sustituye entero
+    // por el diseño final, y los logs se actualizan con origen y
+    // decisión.
+    if (!result.includes("OCR_TASK_REDIRECT_CLEAN_20261213")) {
       result = replaceNonRootBlockWithRedirect(result);
     }
     if (result.includes(oldHandleLogLine)) {

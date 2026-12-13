@@ -7,21 +7,21 @@ import * as FileSystem from "expo-file-system/legacy";
  * ese estado en app/_layout.tsx. Nada de colas de diálogos ni de
  * claves anti-duplicado repartidas por la UI.
  *
- * Un único registro en AsyncStorage guarda el hueco y el último id
- * resuelto:
+ * Un único registro en AsyncStorage guarda el hueco:
  *
- *   { pending: PendingSharedCsv | null,
- *     lastResolved: { id: string; at: number } | null }
+ *   { pending: PendingSharedCsv | null }
  *
  * - `pending` es el único CSV esperando confirmación. Si el hueco
  *   está ocupado (o hay una importación en curso: busy), un CSV
  *   distinto no se encola: se descarta y habrá que compartirlo de
  *   nuevo cuando el hueco quede libre.
- * - `lastResolved` (TTL 5 min) hace idempotentes mostrar e importar:
- *   una re-emisión tardía del mismo intent (recreación de actividad,
- *   refresh de AppState, remount) con el mismo contenido se reconoce
- *   como ya resuelta y no reabre el diálogo, aunque cambie el nombre
- *   del archivo o la URI de origen.
+ * - No hay memoria de resueltos ni ventana de deduplicación tras
+ *   resolver (la antigua de 5 minutos suprimía en silencio el
+ *   diálogo al reexportar el mismo CSV en frío): una vez importado
+ *   o cancelado, compartir el mismo contenido vuelve a ofrecer el
+ *   diálogo. La deduplicación solo actúa dentro del hueco ocupado
+ *   o de la importación en curso, y la UI avisa con toast de cada
+ *   supresión que quede; nunca silencio.
  *
  * El id es la huella del contenido, sin nombre: en caliente el mismo
  * ACTION_SEND puede emitirse 2-3 veces y alguna emisión puede traer
@@ -30,10 +30,9 @@ import * as FileSystem from "expo-file-system/legacy";
  */
 
 export const SHARE_CSV_SLOT_STORAGE_KEY = "ocr_shared_csv_queue";
-// Clave antigua de la lista de tombstones: se migra a lastResolved
-// del registro único la primera vez que se lee y se borra.
+// Clave antigua de la lista de tombstones de resueltos: ya no bloquea
+// nada; se borra la primera vez que se lee el registro.
 const LEGACY_RESOLVED_STORAGE_KEY = "ocr_shared_csv_resolved_keys";
-const LAST_RESOLVED_TTL_MS = 5 * 60_000;
 
 export type PendingSharedCsv = {
   /** Huella del contenido (sin nombre): `<longitud>-<hash8>`. */
@@ -45,7 +44,6 @@ export type PendingSharedCsv = {
 
 type ShareCsvSlotRecord = {
   pending: PendingSharedCsv | null;
-  lastResolved: { id: string; at: number } | null;
 };
 
 export type ShareCsvLogContext = {
@@ -59,7 +57,7 @@ export type OfferSharedCsvResult = {
   decision:
     | "offered"
     | "duplicate-pending"
-    | "already-resolved"
+    | "duplicate-importing"
     | "busy"
     | "missing";
   id: string | null;
@@ -75,13 +73,13 @@ export type RecoverSharedCsvResult = {
 export type ClaimSharedCsvResult =
   | { status: "claimed"; id: string; pending: PendingSharedCsv }
   | {
-      status: "already-resolved" | "busy" | "missing" | "not-found";
+      status: "busy" | "missing" | "not-found";
       id: string;
       pending: null;
     };
 
 export type ResolveSharedCsvResult = {
-  status: "resolved" | "already-resolved" | "not-found";
+  status: "resolved" | "not-found";
   id: string;
 };
 
@@ -115,8 +113,8 @@ function logShare(
 
 /**
  * Normaliza huellas antiguas `nombre|longitud|hash` al id actual
- * `longitud-hash`, para que un pendiente o un tombstone guardados
- * por la versión anterior sigan deduplicando tras actualizar.
+ * `longitud-hash`, para que un pendiente guardado por la versión
+ * anterior siga deduplicando tras actualizar.
  */
 function normalizeLegacyContentKey(key: unknown): string | null {
   if (typeof key !== "string" || !key) return null;
@@ -186,17 +184,8 @@ async function contentIdForFile(uri: string): Promise<string | null> {
   }
 }
 
-function freshLastResolved(
-  lastResolved: ShareCsvSlotRecord["lastResolved"]
-): ShareCsvSlotRecord["lastResolved"] {
-  if (!lastResolved) return null;
-  return Date.now() - lastResolved.at <= LAST_RESOLVED_TTL_MS
-    ? lastResolved
-    : null;
-}
-
 async function loadSlotRecord(): Promise<ShareCsvSlotRecord> {
-  let record: ShareCsvSlotRecord = { pending: null, lastResolved: null };
+  let record: ShareCsvSlotRecord = { pending: null };
   let needsMigrationWrite = false;
 
   try {
@@ -204,7 +193,7 @@ async function loadSlotRecord(): Promise<ShareCsvSlotRecord> {
     if (stored) {
       const parsed = JSON.parse(stored) as Record<string, unknown>;
       if (parsed && typeof parsed.uri === "string") {
-        // Registro antiguo: el pendiente suelto, sin lastResolved.
+        // Registro antiguo: el pendiente suelto.
         const legacy = parsed as {
           uri: string;
           name?: string;
@@ -222,6 +211,10 @@ async function loadSlotRecord(): Promise<ShareCsvSlotRecord> {
         };
         needsMigrationWrite = true;
       } else if (parsed && typeof parsed === "object") {
+        // Registro con hueco; un lastResolved de la versión anterior
+        // se ignora y desaparece en la siguiente escritura: ya no
+        // hay ventana de deduplicación tras resolver.
+        if ("lastResolved" in parsed) needsMigrationWrite = true;
         const pending = parsed.pending as PendingSharedCsv | null;
         if (pending?.uri) {
           record.pending = {
@@ -234,51 +227,25 @@ async function loadSlotRecord(): Promise<ShareCsvSlotRecord> {
                 : Date.now(),
           };
         }
-        const lastResolved = parsed.lastResolved as {
-          id?: string;
-          at?: number;
-        } | null;
-        const normalizedId = normalizeLegacyContentKey(lastResolved?.id);
-        if (normalizedId && typeof lastResolved?.at === "number") {
-          record.lastResolved = { id: normalizedId, at: lastResolved.at };
-        }
       }
     }
   } catch (error) {
     console.warn("[OCR][SHARE] registro ilegible; se parte de vacío:", error);
-    record = { pending: null, lastResolved: null };
+    record = { pending: null };
   }
 
-  // Migración de la lista antigua de tombstones: solo sobrevive el
-  // más reciente como lastResolved del registro único.
+  // La lista antigua de tombstones ya no bloquea reexportaciones:
+  // se borra en cuanto se detecta.
   try {
     const legacyResolved = await AsyncStorage.getItem(
       LEGACY_RESOLVED_STORAGE_KEY
     );
     if (legacyResolved) {
       needsMigrationWrite = true;
-      const parsed = JSON.parse(legacyResolved) as {
-        key?: string;
-        at?: number;
-      }[];
-      if (Array.isArray(parsed) && !record.lastResolved) {
-        const newest = parsed
-          .map((entry) => ({
-            id: normalizeLegacyContentKey(entry?.key),
-            at: typeof entry?.at === "number" ? entry.at : 0,
-          }))
-          .filter((entry) => entry.id)
-          .sort((a, b) => b.at - a.at)[0];
-        if (newest?.id) {
-          record.lastResolved = { id: newest.id, at: newest.at };
-        }
-      }
     }
   } catch {
     // Una lista antigua ilegible no debe bloquear la importación.
   }
-
-  record.lastResolved = freshLastResolved(record.lastResolved);
 
   // Pendiente antiguo sin huella: se calcula del archivo si sigue ahí.
   if (record.pending && !record.pending.id) {
@@ -309,17 +276,21 @@ async function saveSlotRecord(record: ShareCsvSlotRecord): Promise<void> {
 /**
  * Única vía de entrada de un CSV compartido. Copia el contenido a
  * caché propia (la importación ya no depende de la URI content://),
- * calcula la huella y decide contra el hueco y lastResolved:
+ * calcula la huella y decide contra el hueco:
  *
- * - offered: hueco libre, queda pendiente de confirmación.
+ * - offered: hueco libre, queda pendiente de confirmación. También
+ *   si el mismo contenido ya se importó o canceló antes: sin
+ *   ventana de deduplicación tras resolver, reexportar vuelve a
+ *   ofrecer diálogo.
  * - duplicate-pending: mismo contenido ya pendiente; se conserva el
  *   pendiente original y se descarta la copia.
- * - already-resolved: mismo contenido resuelto hace <5 min;
- *   re-emisión resucitada, sin diálogo.
+ * - duplicate-importing: mismo contenido importándose ahora mismo.
  * - busy: hueco ocupado por otro CSV o importación en curso; el
  *   nuevo no se encola.
- * - missing: la URI de origen ya no se puede leer; silencio, sin
- *   diálogo de error ni reintento.
+ * - missing: la URI de origen ya no se puede leer.
+ *
+ * Toda decisión que no ofrece diálogo la explica la UI con un
+ * toast; ninguna supresión es silenciosa.
  */
 export function offerSharedCsv(
   file: { uri: string; name?: string | null },
@@ -342,9 +313,9 @@ export function offerSharedCsv(
         await FileSystem.writeAsStringAsync(localUri, csvText);
       }
     } catch {
-      // Fichero ausente o sin permiso: silencio. Antes esto abría un
-      // diálogo de error y limpiaba la clave anti-duplicado, así que
-      // la siguiente re-emisión lo reintentaba y volvía a fallar.
+      // Fichero ausente o sin permiso: sin diálogo de error; la UI
+      // lo explica con un toast para que no parezca que no pasa
+      // nada.
       logShare(context, null, "missing");
       return { decision: "missing", id: null, pending: null };
     }
@@ -360,14 +331,11 @@ export function offerSharedCsv(
 
     // Hueco huérfano: el temporal pendiente ya no existe (caché
     // limpiada). No debe bloquear como busy ni como duplicado; se
-    // resuelve en silencio y el CSV nuevo puede ocupar el hueco.
+    // limpia y el CSV nuevo puede ocupar el hueco.
     if (
       record.pending &&
       !(await sharedCsvFileExists(record.pending.uri))
     ) {
-      if (record.pending.id && record.pending.id !== id) {
-        record.lastResolved = { id: record.pending.id, at: Date.now() };
-      }
       record.pending = null;
       logShare(context, id, "stale-slot-cleared");
     }
@@ -378,10 +346,10 @@ export function offerSharedCsv(
       return { decision: "duplicate-pending", id, pending: record.pending };
     }
 
-    if (record.lastResolved?.id === id) {
+    if (busyShareId === id) {
       await removeTemporaryFile(localUri);
-      logShare(context, id, "already-resolved");
-      return { decision: "already-resolved", id, pending: null };
+      logShare(context, id, "duplicate-importing");
+      return { decision: "duplicate-importing", id, pending: null };
     }
 
     if (record.pending || busyShareId) {
@@ -396,7 +364,7 @@ export function offerSharedCsv(
       name,
       createdAt: Date.now(),
     };
-    await saveSlotRecord({ pending, lastResolved: record.lastResolved });
+    await saveSlotRecord({ pending });
     logShare(context, id, "offered");
     return { decision: "offered", id, pending };
   });
@@ -405,8 +373,8 @@ export function offerSharedCsv(
 /**
  * Recuperación al montar (solo al montar: en foreground no se
  * re-presenta nada; una re-emisión entra por offerSharedCsv y
- * deduplica contra el hueco/lastResolved). Si el temporal ya no
- * existe, el hueco se resuelve en silencio y no sale diálogo.
+ * deduplica contra el hueco). Si el temporal ya no existe, el
+ * hueco se limpia y no sale diálogo.
  */
 export function recoverPendingSharedCsv(
   context?: ShareCsvLogContext
@@ -414,17 +382,12 @@ export function recoverPendingSharedCsv(
   return serializeSlotOperation(async () => {
     const record = await loadSlotRecord();
     if (!record.pending) {
-      logShare(context, record.lastResolved?.id ?? null, "empty");
+      logShare(context, null, "empty");
       return { decision: "empty", pending: null };
     }
     if (!(await sharedCsvFileExists(record.pending.uri))) {
       const id = record.pending.id || null;
-      await saveSlotRecord({
-        pending: null,
-        lastResolved: id
-          ? { id, at: Date.now() }
-          : record.lastResolved,
-      });
+      await saveSlotRecord({ pending: null });
       logShare(context, id, "missing");
       return { decision: "missing", pending: null };
     }
@@ -434,14 +397,16 @@ export function recoverPendingSharedCsv(
 }
 
 /**
- * Reclama el pendiente para importarlo: vacía el hueco y registra
- * lastResolved antes de importar, así ninguna re-emisión ni un
- * remount pueden volver a mostrarlo ni importarlo dos veces. El
- * temporal se conserva hasta finishClaimedSharedCsv.
+ * Reclama el pendiente para importarlo: vacía el hueco y marca la
+ * importación en curso antes de importar, así ninguna re-emisión
+ * ni un remount pueden volver a mostrarlo ni importarlo dos veces
+ * mientras dura. El temporal se conserva hasta
+ * finishClaimedSharedCsv. Al terminar no queda memoria del id:
+ * compartir el mismo CSV otra vez vuelve a ofrecer diálogo.
  *
  * Idempotente: reclamar dos veces devuelve busy (importación en
- * curso) o already-resolved (ya terminada); si el fichero ya no
- * existe devuelve missing y la UI calla, sin diálogo de error.
+ * curso) o not-found (ya terminada); si el fichero ya no existe
+ * devuelve missing.
  */
 export function claimSharedCsv(
   target: Pick<PendingSharedCsv, "id">,
@@ -455,24 +420,16 @@ export function claimSharedCsv(
     }
     const record = await loadSlotRecord();
     if (record.pending?.id !== id) {
-      const status =
-        record.lastResolved?.id === id ? "already-resolved" : "not-found";
-      logShare(context, id, status);
-      return { status, id, pending: null };
+      logShare(context, id, "not-found");
+      return { status: "not-found", id, pending: null };
     }
     const pending = record.pending;
     if (!(await sharedCsvFileExists(pending.uri))) {
-      await saveSlotRecord({
-        pending: null,
-        lastResolved: { id, at: Date.now() },
-      });
+      await saveSlotRecord({ pending: null });
       logShare(context, id, "missing");
       return { status: "missing", id, pending: null };
     }
-    await saveSlotRecord({
-      pending: null,
-      lastResolved: { id, at: Date.now() },
-    });
+    await saveSlotRecord({ pending: null });
     busyShareId = id;
     logShare(context, id, "claimed");
     return { status: "claimed", id, pending };
@@ -481,7 +438,7 @@ export function claimSharedCsv(
 
 /**
  * Cierra una importación reclamada: borra el temporal y libera el
- * busy. Idempotente; lastResolved ya quedó registrado al reclamar.
+ * busy. Idempotente; no queda memoria del id resuelto.
  */
 export function finishClaimedSharedCsv(
   claimed: Pick<PendingSharedCsv, "id" | "uri">,
@@ -496,8 +453,9 @@ export function finishClaimedSharedCsv(
 
 /**
  * Resuelve el pendiente sin importar (Cancelar). Idempotente:
- * resolver dos veces devuelve already-resolved la segunda, sin
- * tocar un pendiente distinto que ocupe el hueco.
+ * resolver dos veces devuelve not-found la segunda, sin tocar un
+ * pendiente distinto que ocupe el hueco. No queda memoria del id:
+ * compartir el mismo CSV otra vez vuelve a ofrecer diálogo.
  */
 export function resolveSharedCsv(
   target: Pick<PendingSharedCsv, "id" | "uri">,
@@ -507,18 +465,15 @@ export function resolveSharedCsv(
     const id = target.id;
     const record = await loadSlotRecord();
     if (record.pending?.id === id) {
-      await saveSlotRecord({
-        pending: null,
-        lastResolved: { id, at: Date.now() },
-      });
+      await saveSlotRecord({ pending: null });
       await removeTemporaryFile(record.pending.uri);
       logShare(context, id, "resolved");
       return { status: "resolved", id };
     }
-    if (record.lastResolved?.id === id || busyShareId === id) {
-      await removeTemporaryFile(target.uri);
-      logShare(context, id, "already-resolved");
-      return { status: "already-resolved", id };
+    if (busyShareId === id) {
+      // Importándose: no se toca su temporal.
+      logShare(context, id, "busy");
+      return { status: "not-found", id };
     }
     logShare(context, id, "not-found");
     return { status: "not-found", id };
