@@ -124,6 +124,15 @@ const NEARBY_RADIUS_METERS = 5;
 const MARKER_CLOSE_ZOOM_LATITUDE_DELTA = 0.0015;
 const EDITING_MAX_LATITUDE_DELTA = 0.001;
 const EDITING_MAX_LONGITUDE_DELTA = 0.001;
+// Encuadre de un solo punto (o puntos casi idénticos): fitToCoordinates
+// con un único punto produce un zoom extremo/degenerado, así que se anima
+// a una región fija alrededor del punto.
+const SINGLE_POINT_LATITUDE_DELTA = 0.002;
+const SINGLE_POINT_LONGITUDE_DELTA = 0.002;
+// Por debajo de esta extensión en ambos ejes los puntos se consideran
+// casi idénticos y se encuadran como un solo punto (la región fija de
+// arriba los contiene de sobra).
+const NEAR_IDENTICAL_SPAN_DEGREES = 0.001;
 
 function distanceInMeters(a: Coordinate, b: Coordinate): number {
   const latitude1 = (a.latitude * Math.PI) / 180;
@@ -164,6 +173,34 @@ function buildUpdatedLine(
   });
 }
 
+// D9: agrupar por coordenadas cercanas (<= NEARBY_RADIUS_METERS). Lo usan
+// tanto los marcadores pintados como el encuadre al buscar, para encuadrar
+// sobre las coordenadas de los grupos que se ven y no sobre registros
+// crudos que pueden compartir marcador.
+function buildCoordinateGroups(records: CsvRecord[]): CoordinateGroup[] {
+  const grouped: CoordinateGroup[] = [];
+
+  for (const record of records) {
+    const existing = grouped.find(
+      (group) =>
+        distanceInMeters(group.coordinate, record.coordinate) <=
+        NEARBY_RADIUS_METERS,
+    );
+
+    if (existing) {
+      existing.records.push(record);
+    } else {
+      grouped.push({
+        key: `${record.rowIndex}`,
+        coordinate: record.coordinate,
+        records: [record],
+      });
+    }
+  }
+
+  return grouped;
+}
+
 export default function MapaScreen() {
   const { showDialog } = useAppDialog();
   // D2: colores del tema (claro/oscuro) en vez de blancos fijos.
@@ -188,9 +225,29 @@ export default function MapaScreen() {
   const [mapLatitudeDelta, setMapLatitudeDelta] = useState(0.08);
   const [mapLongitudeDelta, setMapLongitudeDelta] = useState(0.08);
   const [newRecordKeys, setNewRecordKeys] = useState<Set<string>>(new Set());
-  const [mapType, setMapType] = useState<"standard" | "satellite">("standard");
-  const mapTypeBeforeEditingRef = useRef<"standard" | "satellite">("standard");
+  // Tipo de mapa elegido a mano. El efectivo se deriva: editando siempre
+  // satélite, y al guardar/cancelar vuelve solo al base (si el base era
+  // satélite, sigue en satélite; si guardar falla se sigue editando y por
+  // tanto en satélite). Sin ref de restauración que pueda desincronizarse.
+  const [baseMapType, setBaseMapType] =
+    useState<"standard" | "satellite">("standard");
   const hasCenteredOnEntryRef = useRef(false);
+
+  // Intención de cámara: cada selección/edición del usuario incrementa la
+  // generación. El centrado inicial (GPS asíncrono) la comprueba tras cada
+  // await y abandona si el usuario ya actuó, para no pisar su encuadre.
+  const cameraIntentGenerationRef = useRef(0);
+  const [mapReady, setMapReady] = useState(false);
+  // Encuadre pedido antes de onMapReady: se aplica en cuanto el mapa está
+  // listo, en vez de perderse o de que lo pise el centrado inicial.
+  const pendingCameraActionRef = useRef<(() => void) | null>(null);
+
+  const setMapRef = useCallback((instance: MapView | null) => {
+    mapRef.current = instance;
+    if (!instance) {
+      setMapReady(false);
+    }
+  }, []);
 
   // Fase 2 (B6): caché en memoria de la última carga al enfocar. Si el CSV
   // y las marcas de nuevos no cambiaron, no se re-parsea ni se re-escribe
@@ -332,29 +389,7 @@ export default function MapaScreen() {
   // hay ninguno, abre grupo propio. Antes cada registro era su propio
   // grupo (key por fila) y el concepto CoordinateGroup no agrupaba nada.
   const groups = useMemo<CoordinateGroup[]>(
-    () => {
-      const grouped: CoordinateGroup[] = [];
-
-      for (const record of filteredRecords) {
-        const existing = grouped.find(
-          (group) =>
-            distanceInMeters(group.coordinate, record.coordinate) <=
-            NEARBY_RADIUS_METERS,
-        );
-
-        if (existing) {
-          existing.records.push(record);
-        } else {
-          grouped.push({
-            key: `${record.rowIndex}`,
-            coordinate: record.coordinate,
-            records: [record],
-          });
-        }
-      }
-
-      return grouped;
-    },
+    () => buildCoordinateGroups(filteredRecords),
     [filteredRecords],
   );
 
@@ -404,23 +439,119 @@ export default function MapaScreen() {
     };
   }, [fallbackInitialCoordinate, groups]);
 
+  // Encuadra unas coordenadas: un solo punto o puntos casi idénticos se
+  // animan a una región fija (fit degenerado = zoom extremo); el resto,
+  // fit con el mismo padding de siempre.
+  const frameCoordinates = (
+    coordinates: Coordinate[],
+    animated = true,
+  ) => {
+    if (!mapRef.current || coordinates.length === 0) {
+      return;
+    }
+
+    let minLatitude = coordinates[0].latitude;
+    let maxLatitude = coordinates[0].latitude;
+    let minLongitude = coordinates[0].longitude;
+    let maxLongitude = coordinates[0].longitude;
+
+    for (const coordinate of coordinates) {
+      minLatitude = Math.min(minLatitude, coordinate.latitude);
+      maxLatitude = Math.max(maxLatitude, coordinate.latitude);
+      minLongitude = Math.min(minLongitude, coordinate.longitude);
+      maxLongitude = Math.max(maxLongitude, coordinate.longitude);
+    }
+
+    if (
+      coordinates.length === 1 ||
+      (maxLatitude - minLatitude <= NEAR_IDENTICAL_SPAN_DEGREES &&
+        maxLongitude - minLongitude <= NEAR_IDENTICAL_SPAN_DEGREES)
+    ) {
+      mapRef.current.animateToRegion(
+        {
+          latitude: (minLatitude + maxLatitude) / 2,
+          longitude: (minLongitude + maxLongitude) / 2,
+          latitudeDelta: SINGLE_POINT_LATITUDE_DELTA,
+          longitudeDelta: SINGLE_POINT_LONGITUDE_DELTA,
+        },
+        animated ? 500 : 0,
+      );
+      return;
+    }
+
+    mapRef.current.fitToCoordinates(coordinates, {
+      edgePadding: {
+        top: 100,
+        right: 50,
+        bottom: 150,
+        left: 50,
+      },
+      animated,
+    });
+  };
+
+  // Ejecuta una acción de cámara pedida por el usuario (selección,
+  // edición, cancelación): marca la intención para que el centrado
+  // inicial no la pise y, si el mapa aún no está listo, la deja en cola
+  // para aplicarla en onMapReady.
+  const runCameraAction = (action: () => void) => {
+    cameraIntentGenerationRef.current += 1;
+
+    if (!mapReady || !mapRef.current) {
+      pendingCameraActionRef.current = action;
+      return;
+    }
+
+    action();
+  };
+
   const handleMapLoaded = async () => {
+    setMapReady(true);
+
+    // Si el usuario ya pidió un encuadre antes de que el mapa estuviera
+    // listo, ese encuadre manda y no hay centrado inicial.
+    const pendingCameraAction = pendingCameraActionRef.current;
+    pendingCameraActionRef.current = null;
+
+    if (pendingCameraAction) {
+      hasCenteredOnEntryRef.current = true;
+      pendingCameraAction();
+      return;
+    }
+
     if (!mapRef.current || hasCenteredOnEntryRef.current) {
       return;
     }
 
     hasCenteredOnEntryRef.current = true;
+    const generationAtStart = cameraIntentGenerationRef.current;
+    const userAlreadyActed = () =>
+      cameraIntentGenerationRef.current !== generationAtStart;
 
     try {
       const servicesEnabled = await Location.hasServicesEnabledAsync();
 
+      if (userAlreadyActed()) {
+        return;
+      }
+
       if (servicesEnabled) {
         const permission = await Location.getForegroundPermissionsAsync();
+
+        if (userAlreadyActed()) {
+          return;
+        }
 
         if (permission.status === "granted") {
           const currentLocation = await Location.getCurrentPositionAsync({
             accuracy: Location.Accuracy.Balanced,
           });
+
+          // Buscar/seleccionar mientras llegaba el GPS: el encuadre del
+          // usuario manda, el centrado inicial se abandona.
+          if (userAlreadyActed() || !mapRef.current) {
+            return;
+          }
 
           mapRef.current.animateToRegion(
             {
@@ -439,6 +570,10 @@ export default function MapaScreen() {
       // Si no se puede obtener la ubicación, usamos el respaldo.
     }
 
+    if (userAlreadyActed() || !mapRef.current) {
+      return;
+    }
+
     if (fallbackInitialCoordinate) {
       mapRef.current.animateToRegion(
         {
@@ -453,20 +588,10 @@ export default function MapaScreen() {
       return;
     }
 
-    if (groups.length > 0) {
-      mapRef.current.fitToCoordinates(
-        groups.map((group) => group.coordinate),
-        {
-          edgePadding: {
-            top: 100,
-            right: 50,
-            bottom: 150,
-            left: 50,
-          },
-          animated: false,
-        },
-      );
-    }
+    frameCoordinates(
+      groups.map((group) => group.coordinate),
+      false,
+    );
   };
 
   const handleSelectPlate = (plate: string | null) => {
@@ -474,32 +599,27 @@ export default function MapaScreen() {
     setSearchQuery(plate ?? "");
     setShowSuggestions(false);
 
-    requestAnimationFrame(() => {
-      if (!mapRef.current) {
-        return;
-      }
+    const nextRecords = plate
+      ? records.filter((record) => record.plate === plate)
+      : records;
 
-      const nextRecords = plate
-        ? records.filter((record) => record.plate === plate)
-        : records;
+    // Encuadrar sobre los grupos que se pintan, no sobre registros
+    // crudos: varios registros en el mismo marcador son un solo punto.
+    const nextGroupCoordinates = buildCoordinateGroups(nextRecords).map(
+      (group) => group.coordinate,
+    );
 
-      const nextCoordinates = nextRecords.map((record) => record.coordinate);
-
-      if (nextCoordinates.length > 0) {
-        mapRef.current.fitToCoordinates(nextCoordinates, {
-          edgePadding: {
-            top: 100,
-            right: 50,
-            bottom: 150,
-            left: 50,
-          },
-          animated: true,
-        });
-      }
+    runCameraAction(() => {
+      requestAnimationFrame(() => {
+        frameCoordinates(nextGroupCoordinates);
+      });
     });
   };
 
   const handleMarkerPress = (group: CoordinateGroup) => {
+    // El usuario ya actuó: que el centrado inicial por GPS no mueva el
+    // mapa bajo el selector ni bajo la edición que se va a abrir.
+    cameraIntentGenerationRef.current += 1;
     // D9: el grupo ya trae los registros cercanos (mismo radio que el
     // useMemo); no hace falta recalcularlos desde filteredRecords.
     if (group.records.length === 1) {
@@ -531,50 +651,43 @@ export default function MapaScreen() {
       });
     }
 
-    mapTypeBeforeEditingRef.current = mapType;
-    setMapType("satellite");
+    // Satélite derivado de estar editando (effectiveMapType); no hay
+    // nada que guardar ni restaurar aquí.
     setSelectedRecord(record);
     setEditingCoordinate(record.coordinate);
 
-    requestAnimationFrame(() => {
-      mapRef.current?.animateToRegion(
-        {
-          latitude: record.coordinate.latitude,
-          longitude: record.coordinate.longitude,
-          latitudeDelta: Math.min(
-            mapLatitudeDelta,
-            EDITING_MAX_LATITUDE_DELTA,
-          ),
-          longitudeDelta: Math.min(
-            mapLongitudeDelta,
-            EDITING_MAX_LONGITUDE_DELTA,
-          ),
-        },
-        350,
-      );
+    runCameraAction(() => {
+      requestAnimationFrame(() => {
+        mapRef.current?.animateToRegion(
+          {
+            latitude: record.coordinate.latitude,
+            longitude: record.coordinate.longitude,
+            latitudeDelta: Math.min(
+              mapLatitudeDelta,
+              EDITING_MAX_LATITUDE_DELTA,
+            ),
+            longitudeDelta: Math.min(
+              mapLongitudeDelta,
+              EDITING_MAX_LONGITUDE_DELTA,
+            ),
+          },
+          350,
+        );
+      });
     });
   };
 
   const cancelEditing = () => {
+    // Al dejar de editar, effectiveMapType vuelve solo al tipo base.
     setSelectedRecord(null);
     setEditingCoordinate(null);
-    setMapType(mapTypeBeforeEditingRef.current);
 
-    requestAnimationFrame(() => {
-      if (mapRef.current && groups.length > 0) {
-        mapRef.current.fitToCoordinates(
-          groups.map((group) => group.coordinate),
-          {
-            edgePadding: {
-              top: 100,
-              right: 50,
-              bottom: 150,
-              left: 50,
-            },
-            animated: true,
-          }
-        );
-      }
+    const groupCoordinates = groups.map((group) => group.coordinate);
+
+    runCameraAction(() => {
+      requestAnimationFrame(() => {
+        frameCoordinates(groupCoordinates);
+      });
     });
   };
 
@@ -631,9 +744,10 @@ export default function MapaScreen() {
 
       await csvFile.write(output);
 
+      // Al dejar de editar, effectiveMapType vuelve solo al tipo base.
+      // Si guardar hubiera fallado, seguiríamos editando en satélite.
       setSelectedRecord(null);
       setEditingCoordinate(null);
-      setMapType(mapTypeBeforeEditingRef.current);
 
       await loadRecords();
 
@@ -673,6 +787,11 @@ export default function MapaScreen() {
   };
 
   const currentCoordinate = editingCoordinate ?? selectedRecord?.coordinate;
+
+  // Satélite derivado: editando siempre satélite; si no, el tipo base
+  // elegido a mano. Guardar, cancelar o fallar al guardar no necesitan
+  // restaurar nada: el tipo sigue al estado de edición.
+  const effectiveMapType = selectedRecord ? "satellite" : baseMapType;
 
   return (
     <ScreenContainer className="flex-1 p-4">
@@ -800,9 +919,9 @@ export default function MapaScreen() {
           </View>
         ) : (
           <MapView
-            ref={mapRef}
+            ref={setMapRef}
             style={StyleSheet.absoluteFill}
-            mapType={mapType}
+            mapType={effectiveMapType}
             initialRegion={initialRegion ?? undefined}
             provider={PROVIDER_GOOGLE}
             showsUserLocation
@@ -815,21 +934,32 @@ export default function MapaScreen() {
             }}
           >
             {!selectedRecord &&
-              groups.map((group) => (
+              groups.map((group) => {
+                const isCloseZoom =
+                  mapLatitudeDelta <= MARKER_CLOSE_ZOOM_LATITUDE_DELTA;
+                const isNewGroup = group.records.some((record) =>
+                  newRecordKeys.has(getDetectionRecordKey(record)),
+                );
+                // El modo de icono va en la key: al cruzar el umbral de
+                // zoom cambian imagen y anchor a la vez, y remontar el
+                // marcador evita que el pin quede sin repintar en nativo.
+                const iconMode = isCloseZoom
+                  ? "pin"
+                  : isNewGroup
+                    ? "bullet-last"
+                    : "bullet";
+
+                return (
                 <Marker
-                  key={group.key}
+                  key={`${group.key}-${iconMode}`}
                   coordinate={group.coordinate}
                   anchor={
-                    mapLatitudeDelta <= MARKER_CLOSE_ZOOM_LATITUDE_DELTA
-                      ? { x: 0.5, y: 1 }
-                      : { x: 0.5, y: 0.5 }
+                    isCloseZoom ? { x: 0.5, y: 1 } : { x: 0.5, y: 0.5 }
                   }
                   image={
-                    mapLatitudeDelta <= MARKER_CLOSE_ZOOM_LATITUDE_DELTA
+                    isCloseZoom
                       ? require("../../assets/images/map-marker-pin.png")
-                      : group.records.some((record) =>
-                          newRecordKeys.has(getDetectionRecordKey(record)),
-                        )
+                      : isNewGroup
                         ? require("../../assets/images/map-marker-bullet-last.png")
                         : require("../../assets/images/map-marker-bullet.png")
                   }
@@ -845,7 +975,8 @@ export default function MapaScreen() {
                   }
                   onPress={() => handleMarkerPress(group)}
                 />
-              ))}
+                );
+              })}
 
             {selectedRecord && currentCoordinate && (
               <Marker
@@ -864,13 +995,13 @@ export default function MapaScreen() {
         {!selectedRecord && loaded && groups.length > 0 && (
           <Pressable
             onPress={() =>
-              setMapType((current) =>
+              setBaseMapType((current) =>
                 current === "standard" ? "satellite" : "standard"
               )
             }
             accessibilityRole="button"
             accessibilityLabel={
-              mapType === "standard"
+              effectiveMapType === "standard"
                 ? "Cambiar a mapa satélite"
                 : "Cambiar a mapa estándar"
             }
