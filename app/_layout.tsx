@@ -154,8 +154,9 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
   // el CSV se arma con la ruta actual (pathnameRef, no un cierre
   // obsoleto); atras en otra ruta navega dentro de la app sin
   // desarmar, y al volver a la ruta armada el siguiente atras mueve
-  // la tarea al fondo y revela la app anterior conservando el
-  // estado. Solo se desarma si moveTaskToBack devuelve true.
+  // la tarea al fondo y revela la app anterior conservando la
+  // tarea en Recientes y su estado, tambien en frio. El nativo
+  // nunca hace finish(): siempre moveTaskToBack(true).
   const shareReturnArmedRef = useRef<{
     pathname: string | null;
     at: number;
@@ -192,13 +193,21 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
         try {
           console.log("[OCR][NAV-DIAG] Atras tras importar: moveTaskToBack");
           const moved = moveTaskToBack() === true;
-          // Desarmar solo si el movimiento funcionó; si no, el
-          // siguiente atras lo reintenta en vez de perderse.
-          if (moved) shareReturnArmedRef.current = null;
-          return moved;
+          console.log(
+            `[OCR][NAV-DIAG] moveTaskToBack resultado=${moved}`
+          );
+          shareReturnArmedRef.current = null;
+          // Consumir siempre este atras: si la tarea ya se movio
+          // pero el nativo devolviera otro valor, devolver false
+          // haria que React Native invocara el atras por defecto
+          // y pudiera terminar la actividad en vez de dejarla en
+          // Recientes. Si no se movio, el siguiente atras ya es
+          // el natural, sin retorno armado.
+          return true;
         } catch (error) {
           console.error("[OCR][NAV-DIAG] moveTaskToBack fallo", error);
-          return false;
+          shareReturnArmedRef.current = null;
+          return true;
         }
       }
     );

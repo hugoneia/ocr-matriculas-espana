@@ -674,6 +674,17 @@ function applyTrampolineManifest(androidManifest, packageName) {
     );
   }
 
+  // La tarea de MainActivity es la tarea normal de la app y debe
+  // quedar en Recientes tras importar y volver con atrás a la
+  // emisora, también en frío (la tarea nace con el intent SEND
+  // reenviado por la trampolín). Los atributos efímeros son solo
+  // de la trampolín; en MainActivity se fijan a false para que
+  // ningún otro plugin ni una pasada anterior los deje puestos.
+  mainActivity.$ = mainActivity.$ || {};
+  mainActivity.$["android:excludeFromRecents"] = "false";
+  mainActivity.$["android:noHistory"] = "false";
+  mainActivity.$["android:autoRemoveFromRecents"] = "false";
+
   // Fuera cualquier trampolín de una pasada anterior y dentro la
   // actual: nunca dos entradas en el selector.
   application.activity = application.activity.filter(
@@ -1172,10 +1183,17 @@ function applyListenerPatch(source) {
 // isPending a false y activity.setIntent(Intent()).
 //
 // moveTaskToBack para el retorno en un atrás tras importar por
-// share: raíz -> moveTaskToBack(true) conserva la tarea; no raíz
-// -> finish() revela la anterior (moveTaskToBack devolvería false
-// y el retorno se perdía). JS lo llama solo cuando se llegó por
-// share y el diálogo ya se resolvió.
+// share: siempre moveTaskToBack(true), nunca finish(). La rama
+// anterior terminaba la actividad si no era raíz de su tarea y
+// la app desaparecía sin quedar abierta en Recientes; con la
+// trampolín MainActivity vive en su propia tarea y atrás debe
+// revelar la emisora conservando la tarea destino y su estado,
+// también en frío. moveTaskToBack(true) mueve la tarea entera
+// aunque la actividad no sea la raíz (nonRoot=true), y antes se
+// limpia excludeFromRecents de la propia tarea para que quede
+// en Recientes aunque el intent raíz naciera como SEND. JS lo
+// llama solo cuando se llegó por share y el diálogo ya se
+// resolvió.
 function applyConsumeAndMovePatch(source) {
   let result = source;
 
@@ -1262,8 +1280,30 @@ function applyConsumeAndMovePatch(source) {
     );
   }
 
-  // 5) moveTaskToBack raíz/no-raíz (migra el bloque anterior).
-  const moveBlock = `        // OCR_MOVE_TASK_TO_BACK: raíz -> moveTaskToBack(true) conserva
+  // 5) moveTaskToBack sin finish() (migra los bloques anteriores:
+  // el simple y el raíz/no-raíz que terminaba la actividad).
+  const moveBlock = `        // OCR_MOVE_TASK_TO_BACK: siempre moveTaskToBack(true),
+        // nunca finish(): atrás tras importar revela la emisora y
+        // la tarea destino queda abierta en Recientes con su
+        // estado, también si la actividad no fuera la raíz.
+        Function("moveTaskToBack") {
+            val current = instance?.currentActivity
+            if (current == null) {
+                Log.w("OCRShareIntent", "moveTaskToBack sin actividad actual")
+                false
+            } else {
+                try {
+                    val activityManager = current.getSystemService(android.app.ActivityManager::class.java)
+                    activityManager?.appTasks?.firstOrNull { it.taskInfo.id == current.taskId }?.setExcludeFromRecents(false)
+                } catch (error: Exception) {
+                    Log.w("OCRShareIntent", "setExcludeFromRecents(false) fallo", error)
+                }
+                val moved = current.moveTaskToBack(true)
+                Log.i("OCRShareIntent", "moveTaskToBack taskId=" + current.taskId + " isTaskRoot=" + current.isTaskRoot + " resultado=" + moved)
+                moved
+            }
+        }`;
+  const movePreviousBlock = `        // OCR_MOVE_TASK_TO_BACK: raíz -> moveTaskToBack(true) conserva
         // la tarea; no raíz -> finish() revela la actividad anterior.
         Function("moveTaskToBack") {
             val current = instance?.currentActivity
@@ -1284,14 +1324,16 @@ function applyConsumeAndMovePatch(source) {
         Function("moveTaskToBack") {
             instance?.currentActivity?.moveTaskToBack(true) ?: false
         }`;
-  if (result.includes(moveOldBlock)) {
+  if (result.includes(movePreviousBlock)) {
+    result = result.replace(movePreviousBlock, moveBlock);
+  } else if (result.includes(moveOldBlock)) {
     result = result.replace(moveOldBlock, moveBlock);
   } else if (!result.includes(moveBlock)) {
     result = replaceOnce(
       result,
       clearConsuming,
       clearConsuming + "\n\n" + moveBlock,
-      "moveTaskToBack raíz/no-raíz"
+      "moveTaskToBack sin finish"
     );
   }
 
@@ -1304,6 +1346,7 @@ function applyConsumeAndMovePatch(source) {
     result.includes("OCR_CONSUME_SHARE_INTENT_CLEAR") &&
     result.includes("getShareIntent: emitiendo intent del singleton") &&
     result.includes(moveBlock) &&
+    !result.includes("current.finish()") &&
     !result.includes("instance?.currentActivity?.moveTaskToBack(true) ?: false");
   if (!valid) {
     throw new Error("La validación de consumo/moveTaskToBack ha fallado.");
