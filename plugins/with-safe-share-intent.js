@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { withDangerousMod } = require("@expo/config-plugins");
+const { withDangerousMod, withMainActivity } = require("@expo/config-plugins");
 
 const oldSignature = `        @SuppressLint("Range")
         private fun getFileInfo(uri: Uri): Map<String, String?> {`;
@@ -363,34 +363,43 @@ function applyNotifyNullGuardPatch(source) {
 }
 
 
-// Redirección de la actividad intrusa a la raíz propia (diseño
-// final, 2026-12-13). Causa raíz probada con bugreport: el selector
-// de compartir entrega el ACTION_SEND dentro de la tarea emisora,
-// sin FLAG_ACTIVITY_NEW_TASK (con NEW_DOCUMENT|MULTIPLE_TASK|
-// FORWARD_RESULT), y Android crea una segunda MainActivity intrusa
-// dentro de esa tarea ajena pese a launchMode singleTask: singleTask
-// no impide una instancia en tarea ajena si el intent no pide tarea
-// nueva. Procesar en sitio dejaba dos RootLayout vivos en el mismo
-// proceso (mismo estado, diálogo pintado dos veces), el mapa muerto
-// en la intrusa y atrás revelando la emisora.
+// Puerta de actividad intrusa ANTES de la superficie React
+// (2026-12-14, mismo diseño aprobado para LPD). Causa raíz probada
+// con vídeo + bugreport: el selector de compartir entrega el
+// ACTION_SEND dentro de la tarea emisora, sin FLAG_ACTIVITY_NEW_TASK
+// (con NEW_DOCUMENT|MULTIPLE_TASK|FORWARD_RESULT), y Android crea
+// una segunda MainActivity intrusa dentro de esa tarea ajena pese a
+// launchMode singleTask: singleTask no impide una instancia en tarea
+// ajena si el intent no pide tarea nueva.
 //
-// Diseño: una sola vía, en caliente y en frío. La intrusa nunca
-// emite a JS ni sobrevive: relanza el intent explícito a su propio
-// componente con NEW_TASK|CLEAR_TOP|SINGLE_TOP y se cierra con
-// finish(). NEW_TASK busca la tarea de la propia afinidad (la de la
-// raíz superviviente, si existe; si no, crea una nueva): la intrusa
-// vive en la tarea emisora, de otra afinidad, así que CLEAR_TOP
-// limpia lo que haya sobre la raíz propia y el intent se entrega a
-// esa raíz como onNewIntent (SINGLE_TOP/singleTask), nunca a la
-// intrusa. En frío, la actividad creada es raíz de su tarea y
-// procesa una vez. Sin bucle: solo redirige la actividad no raíz
-// con share; la raíz procesa normal.
+// La versión anterior redirigía dentro de handleShareIntent del
+// módulo expo-share-intent, pero eso solo corre cuando JS ya arrancó
+// en la intrusa: montaba una segunda superficie React/RootLayout en
+// el mismo proceso, contaminaba la navegación y a veces dejaba el
+// diálogo ausente en frío o el mapa muerto en caliente. Por eso la
+// puerta se mueve a MainActivity.onCreate, antes de super.onCreate:
+// si la actividad no es raíz de su tarea y la acción es compartir,
+// relanza el intent explícito a su propio componente con
+// NEW_TASK|CLEAR_TOP|SINGLE_TOP, concede la lectura del CSV y se
+// cierra con finish() sin llamar a super. La intrusa nunca monta
+// JS, nunca arma el singleton (el listener de ciclo de vida de
+// expo-share-intent corre dentro de super.onCreate) y nunca emite.
+//
+// NEW_TASK busca la tarea de la propia afinidad (la de la raíz
+// superviviente, si existe; si no, crea una nueva): la intrusa vive
+// en la tarea emisora, de otra afinidad, así que CLEAR_TOP limpia
+// lo que haya sobre la raíz propia y el intent se entrega a esa
+// raíz como onNewIntent (SINGLE_TOP/singleTask), nunca a la
+// intrusa. En frío, la actividad creada es raíz de su tarea, arma
+// el singleton y JS lo recoge con getShareIntent. Sin bucle: solo
+// redirige la actividad no raíz con share; la raíz procesa normal.
 //
 // No se usa ActivityManager.AppTask.startActivity(): probado en
 // bugreport que Android lo rechaza siempre cuando la raíz de la
-// tarea destino es la misma MainActivity singleTask (3/3), y el
-// plan B de procesar en sitio dejaba la intrusa zombi. Esa rama se
-// retiró; no reintroducirla.
+// tarea destino es la misma MainActivity singleTask (3/3). Esa rama
+// se retiró y no debe reintroducirse. Tampoco hay plan B de
+// procesar en sitio: si el relanzamiento fallara, se registra el
+// error y la intrusa se cierra igual, sin montar una segunda raíz.
 //
 // Permiso de lectura del CSV: el intent reenviado es copia del
 // original (conserva data/type/extras/ClipData), lleva
@@ -398,93 +407,172 @@ function applyNotifyNullGuardPatch(source) {
 // explícitamente con grantUriPermission para la URI de data,
 // EXTRA_STREAM y ClipData. El destino es el mismo paquete/UID, así
 // que el permiso concedido al compartir sobrevive al relanzamiento.
-function buildTaskRedirectBlock(indent) {
+//
+// El módulo expo-share-intent ya no redirige ni clasifica por
+// actividad actual: a handleShareIntent solo llega la raíz (frío
+// por getShareIntent, caliente por onNewIntent). Se conservan el
+// singleton, el consumo del intent, la cola de un hueco, el diálogo
+// desde estado y los toasts explicativos.
+const MAIN_ACTIVITY_GATE_MARKER = "OCR_INTRUDER_GATE_MAIN_ACTIVITY";
+const MODULE_NO_REDIRECT_MARKER = "OCR_NO_REDIRECT_IN_MODULE";
+
+function buildMainActivityGate(indent) {
   const i = indent;
   const i2 = indent + "    ";
   const i3 = indent + "        ";
   const i4 = indent + "            ";
   return [
-    i + "if (activity != null && !activity.isTaskRoot && intent.type != null && (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE || intent.action == Intent.ACTION_VIEW)) {",
-    i2 + "// OCR_TASK_REDIRECT_CLEAN_20261213: intrusa en tarea ajena.",
-    i2 + "// No emitir aquí: entregar a la raíz propia (existente o",
-    i2 + "// creada) con NEW_TASK|CLEAR_TOP|SINGLE_TOP y finish().",
-    i2 + "val forwardedIntent = Intent(intent).apply {",
-    i3 + "component = android.content.ComponentName(activity.packageName, activity.javaClass.name)",
+    i + "// " + MAIN_ACTIVITY_GATE_MARKER + ": puerta intrusa antes de",
+    i + "// super.onCreate. Si esta MainActivity no es raíz de su tarea",
+    i + "// y trae un share, es la intrusa creada por el selector en la",
+    i + "// tarea emisora: entregar a la raíz propia y cerrarse sin",
+    i + "// montar JS ni armar el singleton de expo-share-intent.",
+    i + "val ocrShareIntent = intent",
+    i + "if (!isTaskRoot && ocrShareIntent?.type != null && (ocrShareIntent.action == android.content.Intent.ACTION_SEND || ocrShareIntent.action == android.content.Intent.ACTION_SEND_MULTIPLE || ocrShareIntent.action == android.content.Intent.ACTION_VIEW)) {",
+    i2 + 'android.util.Log.i("OCRShareIntent", "decision=puerta-intrusa-antes-de-react taskId=" + taskId + " isTaskRoot=false action=" + ocrShareIntent.action + " type=" + ocrShareIntent.type + " flags=" + ocrShareIntent.flags)',
+    i2 + "val ocrPackageName = packageName",
+    i2 + "val ocrComponentName = javaClass.name",
+    i2 + "val forwardedIntent = android.content.Intent(ocrShareIntent).apply {",
+    i3 + "component = android.content.ComponentName(ocrPackageName, ocrComponentName)",
     i3 + "// Fuera los flags que ataban la instancia a la tarea",
     i3 + "// emisora; dentro tarea propia y permiso de lectura.",
-    i3 + "flags = (flags and (Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_FORWARD_RESULT or Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP).inv()) or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION",
+    i3 + "flags = (flags and (android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK or android.content.Intent.FLAG_ACTIVITY_FORWARD_RESULT or android.content.Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP).inv()) or android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION",
     i2 + "}",
     i2 + "// Conceder lectura explícita de las URIs compartidas para",
     i2 + "// que el permiso sobreviva al relanzamiento a la raíz.",
     i2 + "val sharedUris = mutableListOf<android.net.Uri>()",
-    i2 + "intent.data?.let { sharedUris.add(it) }",
-    i2 + "when (val stream = intent.extras?.get(Intent.EXTRA_STREAM)) {",
+    i2 + "ocrShareIntent.data?.let { sharedUris.add(it) }",
+    i2 + "when (val stream = ocrShareIntent.extras?.get(android.content.Intent.EXTRA_STREAM)) {",
     i3 + "is android.net.Uri -> sharedUris.add(stream)",
     i3 + "is ArrayList<*> -> stream.filterIsInstance<android.net.Uri>().forEach { sharedUris.add(it) }",
     i2 + "}",
-    i2 + "intent.clipData?.let { clip ->",
+    i2 + "ocrShareIntent.clipData?.let { clip ->",
     i3 + "for (index in 0 until clip.itemCount) {",
     i4 + "clip.getItemAt(index).uri?.let { sharedUris.add(it) }",
     i3 + "}",
     i2 + "}",
     i2 + "for (uri in sharedUris) {",
     i3 + "try {",
-    i4 + "activity.grantUriPermission(activity.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)",
+    i4 + "grantUriPermission(ocrPackageName, uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)",
     i3 + "} catch (error: Exception) {",
-    i4 + 'Log.w("OCRShareIntent", "grantUriPermission fallo para URI compartida", error)',
+    i4 + 'android.util.Log.w("OCRShareIntent", "grantUriPermission fallo para URI compartida", error)',
     i3 + "}",
     i2 + "}",
     i2 + "try {",
-    i3 + 'Log.i("OCRShareIntent", "decision=redirigir-a-raiz-propia origenTaskId=" + activity.taskId + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
-    i3 + "// Consumir singleton e intrusa sin emitir: la raíz emitirá",
-    i3 + "// una sola vez al recibir el intent (onNewIntent en",
-    i3 + "// caliente, onCreate/getShareIntent en frío).",
-    i3 + "ExpoShareIntentSingleton.intent = null",
-    i3 + "ExpoShareIntentSingleton.isPending = false",
-    i3 + "activity.setIntent(Intent())",
-    i3 + "activity.startActivity(forwardedIntent)",
-    i3 + "activity.finish()",
-    i3 + "return",
+    i3 + "startActivity(forwardedIntent)",
+    i3 + 'android.util.Log.i("OCRShareIntent", "decision=intrusa-entregada-a-raiz-propia origenTaskId=" + taskId)',
     i2 + "} catch (error: Exception) {",
-    i3 + 'Log.e("OCRShareIntent", "decision=fallo-redirigir-a-raiz-propia origenTaskId=" + activity.taskId + " isTaskRoot=false", error)',
+    i3 + 'android.util.Log.e("OCRShareIntent", "decision=fallo-puerta-intrusa origenTaskId=" + taskId, error)',
     i2 + "}",
-    i2 + "// Último recurso, solo si el lanzamiento ha fallado y no",
-    i2 + "// hay raíz ni forma de crearla: procesar en sitio antes",
-    i2 + "// que perder el CSV. No es un camino normal ni deja una",
-    i2 + "// segunda raíz conviviendo con la propia.",
-    i2 + 'Log.w("OCRShareIntent", "decision=procesar-en-sitio-ultimo-recurso taskId=" + activity.taskId + " isTaskRoot=false action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)',
+    i2 + "// Sin super.onCreate y sin plan B en sitio: la intrusa se",
+    i2 + "// cierra siempre y nunca monta una segunda superficie React.",
+    i2 + "setIntent(android.content.Intent())",
+    i2 + "finish()",
+    i2 + "return",
     i + "}",
+    i + 'android.util.Log.i("OCRShareIntent", "decision=" + (if (isTaskRoot) "procesar-en-raiz" else "procesar-no-raiz-sin-share") + " taskId=" + taskId + " isTaskRoot=" + isTaskRoot + " action=" + ocrShareIntent?.action + " type=" + ocrShareIntent?.type + " flags=" + (ocrShareIntent?.flags ?: 0))',
   ].join("\n");
 }
 
-function replaceNonRootBlockWithRedirect(source) {
+// Inserta la puerta al principio de MainActivity.onCreate, antes de
+// setTheme/super.onCreate de la plantilla Expo. Idempotente: si el
+// marcador ya está, valida que la puerta sigue completa y no toca
+// nada. Si la plantilla cambia y onCreate no se reconoce una única
+// vez, falla en prebuild en vez de generar una APK sin puerta.
+function applyMainActivityGate(source) {
+  if (source.includes(MAIN_ACTIVITY_GATE_MARKER)) {
+    const required = [
+      "decision=puerta-intrusa-antes-de-react",
+      "decision=intrusa-entregada-a-raiz-propia",
+      '"procesar-en-raiz"',
+      "val forwardedIntent = android.content.Intent(ocrShareIntent).apply {",
+      "android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION",
+      "grantUriPermission(ocrPackageName, uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)",
+      "startActivity(forwardedIntent)",
+      "finish()",
+    ];
+    for (const token of required) {
+      if (!source.includes(token)) {
+        throw new Error("Puerta intrusa de MainActivity incompleta: falta " + token);
+      }
+    }
+    const gateIndex = source.indexOf(MAIN_ACTIVITY_GATE_MARKER);
+    const superIndex = source.indexOf("super.onCreate");
+    if (superIndex < 0 || gateIndex > superIndex) {
+      throw new Error("La puerta intrusa debe ir antes de super.onCreate.");
+    }
+    return source;
+  }
+
+  const onCreatePattern =
+    /^([ \t]*)override fun onCreate\(savedInstanceState: Bundle\?\) \{[ \t]*$/gm;
+  const matches = Array.from(source.matchAll(onCreatePattern));
+  if (matches.length !== 1) {
+    throw new Error(
+      "No se reconoce un único MainActivity.onCreate. Coincidencias: " +
+        matches.length
+    );
+  }
+  const match = matches[0];
+  const insertAt = match.index + match[0].length;
+  const gate = buildMainActivityGate(match[1] + "    ");
+  const result =
+    source.slice(0, insertAt) + "\n" + gate + source.slice(insertAt);
+
+  const gateIndex = result.indexOf(MAIN_ACTIVITY_GATE_MARKER);
+  const superIndex = result.indexOf("super.onCreate");
+  if (superIndex < 0 || gateIndex > superIndex) {
+    throw new Error("La puerta intrusa debe ir antes de super.onCreate.");
+  }
+  kotlinBracePairs(result);
+  return result;
+}
+
+// Retira del módulo cualquier bloque de actividad no raíz: el
+// original de expo-share-intent 8.0.1 (relanzamiento NEW_TASK a
+// secas), el de versiones anteriores del parche (proceso en sitio o
+// AppTask.startActivity) y el de la versión limpia anterior
+// (redirección NEW_TASK|CLEAR_TOP|SINGLE_TOP dentro de
+// handleShareIntent). Todos son inalcanzables con la puerta en
+// MainActivity y clasificar por actividad actual solo reintroduce
+// la segunda superficie React que se quiere evitar.
+function removeNonRootBlock(source) {
   const conditions = [
+    "if (activity != null && !activity.isTaskRoot && intent.type != null && (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE || intent.action == Intent.ACTION_VIEW)) {",
     "if (!fromNewIntent && activity != null && !activity.isTaskRoot) {",
     "if (activity != null && !activity.isTaskRoot) {",
-    // Bloque de redirección anterior (con AppTask.startActivity):
-    // misma condición que el diseño final, se sustituye entero.
-    "if (activity != null && !activity.isTaskRoot && intent.type != null && (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE || intent.action == Intent.ACTION_VIEW)) {",
   ];
   const present = conditions.filter((c) => countText(source, c) > 0);
+  if (present.length === 0) {
+    return source;
+  }
   if (present.length !== 1 || countText(source, present[0]) !== 1) {
     throw new Error(
-      "No se reconoce un único bloque de actividad no raíz para redirigir. Condiciones presentes: " +
+      "No se reconoce un único bloque de actividad no raíz para retirar. Condiciones presentes: " +
         present.length
     );
   }
-  return replaceKotlinIfBlock(
-    source,
-    present[0],
-    (indent) => buildTaskRedirectBlock(indent),
-    "redirección a tarea propia"
-  );
+  const condition = present[0];
+  const first = source.indexOf(condition);
+  const openIndex = first + condition.lastIndexOf("{");
+  const closeIndex = findMatchingKotlinBrace(source, openIndex);
+  const lineStart = source.lastIndexOf("\n", first) + 1;
+  const indent = source.slice(lineStart, first);
+  if (!/^[ \t]*$/.test(indent)) {
+    throw new Error("Indentación Kotlin inesperada al retirar el bloque no raíz.");
+  }
+  // Fuera el bloque entero y la línea en blanco que lo seguía, si la hay.
+  let end = closeIndex + 1;
+  if (source[end] === "\n") end += 1;
+  return source.slice(0, lineStart) + source.slice(end);
 }
 
+
 // getShareIntent limpiaba el singleton tras handleShareIntent sin
-// mirar si seguía siendo el mismo objeto. Con la redirección en frío,
-// la raíz relanzada re-arma el singleton en onCreate con el intent
-// relanzado; si la limpieza de la intrusa llegara después, borraría
-// ese intent y el CSV se perdería. Solo se limpia por identidad.
+// mirar si seguía siendo el mismo objeto. Con la puerta intrusa,
+// la raíz creada en frío re-arma el singleton en onCreate con el
+// intent entregado; una limpieza tardía de otro objeto lo
+// borraría y el CSV se perdería. Solo se limpia por identidad.
 function applySingletonIdentityPatch(source) {
   const marker = "OCR_SINGLETON_IDENTITY_CLEAR";
   if (source.includes(marker)) {
@@ -494,15 +582,22 @@ function applySingletonIdentityPatch(source) {
     ) {
       throw new Error("El parche de identidad del singleton está incompleto.");
     }
-    return source;
+    // Migrar el comentario de la versión con redirección en el
+    // módulo para converger al mismo resultado.
+    return source.replace(
+      "                // mismo objeto; la raíz relanzada puede haber\n" +
+        "                // re-armado el singleton con su propio intent.",
+      "                // mismo objeto; la raíz puede haber re-armado el\n" +
+        "                // singleton con su propio intent."
+    );
   }
   const oldBlock =
     "                handleShareIntent(ExpoShareIntentSingleton.intent!!);\n" +
     "                ExpoShareIntentSingleton.intent = null";
   const newBlock =
     "                // " + marker + ": solo limpiar si sigue siendo el\n" +
-    "                // mismo objeto; la raíz relanzada puede haber\n" +
-    "                // re-armado el singleton con su propio intent.\n" +
+    "                // mismo objeto; la raíz puede haber re-armado el\n" +
+    "                // singleton con su propio intent.\n" +
     "                val handledSingletonIntent = ExpoShareIntentSingleton.intent\n" +
     "                handleShareIntent(handledSingletonIntent!!)\n" +
     "                if (ExpoShareIntentSingleton.intent === handledSingletonIntent) {\n" +
@@ -511,48 +606,50 @@ function applySingletonIdentityPatch(source) {
   return replaceOnce(source, oldBlock, newBlock, "limpieza singleton por identidad");
 }
 
-function validateTaskRedirectPatch(result) {
+function validateNoModuleRedirect(result) {
   const required = [
-    "OCR_TASK_REDIRECT_CLEAN_20261213",
+    MODULE_NO_REDIRECT_MARKER,
     "OCR_SINGLETON_IDENTITY_CLEAR",
-    "val forwardedIntent = Intent(intent).apply {",
-    "activity.startActivity(forwardedIntent)",
-    "activity.grantUriPermission(activity.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)",
-    "Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION",
-    "decision=redirigir-a-raiz-propia",
-    "decision=procesar-en-sitio-ultimo-recurso",
-    "procesar-en-raiz",
+    "handleShareIntent(intent: Intent, fromNewIntent: Boolean = false)",
+    "handleShareIntent(it, fromNewIntent = true)",
     "if (ExpoShareIntentSingleton.intent === handledSingletonIntent)",
   ];
   for (const token of required) {
     if (!result.includes(token)) {
-      throw new Error("Parche de redirección incompleto: falta " + token);
+      throw new Error("Parche sin redirección en el módulo incompleto: falta " + token);
     }
   }
   const forbidden = [
+    // Redirección retirada: vive en MainActivity, antes de React.
+    "OCR_TASK_REDIRECT_CLEAN_20261213",
     "OCR_NON_ROOT_PROCESS_IN_PLACE",
     "OCR_PROCESS_IN_PLACE_NO_FORWARD",
     "OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK",
-    // Diseño anterior retirado: AppTask.startActivity() hacia la
-    // tarea propia lo rechaza Android siempre (bugreport 3/3).
+    "val forwardedIntent",
+    "activity.startActivity(forwardedIntent)",
     "existingTask.startActivity",
     "val existingTask",
+    "decision=redirigir-a-raiz-propia",
     "decision=reenviara-tarea-propia",
     "decision=relanzar-raiz-propia",
+    "decision=procesar-en-sitio-ultimo-recurso",
     "se procesa el intent en sitio sin reenviar",
-    "se procesa en sitio\"",
+    // Clasificación por actividad actual en handleShareIntent: a
+    // este módulo solo llega la raíz. moveTaskToBack sí mira
+    // isTaskRoot, pero con `current`, no con `activity`.
+    "!activity.isTaskRoot",
+    "activity?.isTaskRoot",
+    "val activity = instance?.currentActivity",
     ' + " stream=" + streamExtra',
   ];
   for (const token of forbidden) {
     if (result.includes(token)) {
-      throw new Error("Parche de redirección incompleto: sigue presente " + token);
+      throw new Error("Parche sin redirección en el módulo incompleto: sigue presente " + token);
     }
-  }
-  if (countText(result, "activity.finish()") < 1) {
-    throw new Error("Parche de redirección incompleto: falta finish() de la intrusa.");
   }
   return true;
 }
+
 
 function applyPatch(source) {
   let result = source;
@@ -561,24 +658,22 @@ function applyPatch(source) {
   result = applyNotifyNullGuardPatch(result);
 
   const baseMarker = "OCR_SAFE_SHARE_INTENT_PATCH";
-  const hotMarker = "OCR_NO_RELAUNCH_ON_NEW_INTENT";
 
-  // Actividad no raíz = intrusa en tarea ajena (bugreport
-  // 2026-12-13: el selector crea una segunda MainActivity dentro
-  // de la tarea emisora pese a singleTask, porque el SEND llega
-  // sin NEW_TASK). Procesar en sitio dejaba dos RootLayout y
-  // diálogo duplicado; la intrusa entrega el intent a la raíz
-  // propia con NEW_TASK|CLEAR_TOP|SINGLE_TOP y se cierra, sin
-  // emitir. Ver buildTaskRedirectBlock.
-  // El marcador OCR_NO_RELAUNCH_ON_NEW_INTENT se conserva solo como
-  // señal de migración de versiones anteriores del parche.
-
+  // Sin redirección ni clasificación por actividad actual en el
+  // módulo (2026-12-14): la puerta intrusa vive en
+  // MainActivity.onCreate, antes de super.onCreate y de montar JS
+  // (ver buildMainActivityGate). A handleShareIntent solo llega la
+  // raíz: en frío por getShareIntent tras armar el singleton, en
+  // caliente por onNewIntent. Aquí solo se procesa y se registra.
+  // El marcador OCR_NO_RELAUNCH_ON_NEW_INTENT de versiones
+  // anteriores se retira al migrar; ya no señala ningún camino.
   const handleLogLine =
-    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " taskId=" + (activity?.taskId ?: -1) + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity") + " decision=" + (if (activity?.isTaskRoot == true) "procesar-en-raiz" else "evaluar-redireccion") + " flags=" + intent.flags + " action=" + intent.action + " type=" + intent.type)';
-  const previousHandleLogLine =
-    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " taskId=" + (activity?.taskId ?: -1) + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity") + " flags=" + intent.flags + " action=" + intent.action + " type=" + intent.type)';
-  const oldHandleLogLine =
-    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity"))';
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " action=" + intent.action + " type=" + intent.type + " flags=" + intent.flags)';
+  const previousHandleLogLines = [
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " taskId=" + (activity?.taskId ?: -1) + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity") + " decision=" + (if (activity?.isTaskRoot == true) "procesar-en-raiz" else "evaluar-redireccion") + " flags=" + intent.flags + " action=" + intent.action + " type=" + intent.type)',
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " taskId=" + (activity?.taskId ?: -1) + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity") + " flags=" + intent.flags + " action=" + intent.action + " type=" + intent.type)',
+    'Log.i("OCRShareIntent", "handleShareIntent fromNewIntent=" + fromNewIntent + " isTaskRoot=" + (activity?.isTaskRoot ?: "no-activity"))',
+  ];
   const newIntentLogLine =
     'Log.i("OCRShareIntent", "OnNewIntent recibido action=" + it.action + " type=" + it.type + " flags=" + it.flags)';
   const oldNewIntentLogLine = 'Log.i("OCRShareIntent", "OnNewIntent recibido")';
@@ -611,104 +706,135 @@ function applyPatch(source) {
     throw new Error("La validación del parche base ha fallado.");
   }
 
-  const validateHot = () => {
-    const valid =
-      result.includes(hotMarker) &&
-      result.includes("handleShareIntent(intent: Intent, fromNewIntent: Boolean = false)") &&
-      result.includes("handleShareIntent(it, fromNewIntent = true)") &&
-      result.includes(newIntentLogLine) &&
-      result.includes(handleLogLine) &&
-      result.includes("OCR_TASK_REDIRECT_CLEAN_20261213") &&
-      result.includes("activity.startActivity(forwardedIntent)") &&
-      !result.includes("existingTask.startActivity") &&
-      !result.includes("OCR_PROCESS_IN_PLACE_NO_FORWARD") &&
-      !result.includes("OCR_HOT_TASK_FORWARD_TO_EXISTING_TASK") &&
-      !result.includes("handleShareIntent(intent, fromNewIntent = true)");
-    if (!valid) {
-      throw new Error("La validación del parche de app caliente ha fallado.");
-    }
-  };
+  // 1) Fuera el bloque de actividad no raíz, venga de la versión
+  //    que venga (original, parche anterior o versión limpia).
+  result = removeNonRootBlock(result);
 
-  if (result.includes(hotMarker)) {
-    // Migración desde versiones anteriores: el bloque no raíz
-    // (proceso en sitio, relanzamiento NEW_TASK a secas o la
-    // redirección con AppTask.startActivity) se sustituye entero
-    // por el diseño final, y los logs se actualizan con origen y
-    // decisión.
-    if (!result.includes("OCR_TASK_REDIRECT_CLEAN_20261213")) {
-      result = replaceNonRootBlockWithRedirect(result);
+  // 2) Fuera la clasificación por actividad actual y su log: el
+  //    log nuevo no mira la actividad, solo el intent recibido.
+  for (const previousLogLine of previousHandleLogLines) {
+    if (result.includes(previousLogLine)) {
+      result = result.replace(previousLogLine, handleLogLine);
     }
-    if (result.includes(oldHandleLogLine)) {
-      result = result.replace(oldHandleLogLine, handleLogLine);
-    }
-    if (result.includes(previousHandleLogLine)) {
-      result = result.replace(previousHandleLogLine, handleLogLine);
-    }
-    if (result.includes(oldNewIntentLogLine)) {
-      result = result.replace(oldNewIntentLogLine, newIntentLogLine);
-    }
-    validateHot();
-    return result;
   }
-  const signaturePattern =
-    /^([ \t]*)(private[ \t]+)?fun handleShareIntent\(intent: Intent\)[ \t]*\{/gm;
+  const activityLinePattern =
+    /^[ \t]*val activity = instance\?\.currentActivity[ \t]*\n/gm;
+  const activityLineMatches = Array.from(result.matchAll(activityLinePattern));
+  if (activityLineMatches.length > 1) {
+    throw new Error("Se reconoce más de una obtención de currentActivity.");
+  }
+  result = result.replace(activityLinePattern, "");
 
-  const signatureMatches = Array.from(result.matchAll(signaturePattern));
-
-  if (signatureMatches.length !== 1) {
-    throw new Error(
-      "No se reconoce una única función handleShareIntent. Coincidencias: " +
-      signatureMatches.length
-    );
+  // 3) Firma con fromNewIntent (solo para el log de origen) y
+  //    marcador del diseño sin redirección en el módulo.
+  const signatureWithParam =
+    "fun handleShareIntent(intent: Intent, fromNewIntent: Boolean = false) {";
+  if (result.includes(signatureWithParam)) {
+    if (countText(result, signatureWithParam) !== 1) {
+      throw new Error("No se reconoce una única función handleShareIntent.");
+    }
+    if (!result.includes(MODULE_NO_REDIRECT_MARKER)) {
+      const oldMarkerPattern =
+        /^([ \t]*)\/\/ OCR_NO_RELAUNCH_ON_NEW_INTENT[ \t]*\n(?=[ \t]*(?:private[ \t]+)?fun handleShareIntent\()/m;
+      if (oldMarkerPattern.test(result)) {
+        result = result.replace(
+          oldMarkerPattern,
+          "$1// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n"
+        );
+      } else {
+        const signaturePattern =
+          /^([ \t]*)((?:private[ \t]+)?fun handleShareIntent\(intent: Intent, fromNewIntent: Boolean = false\) \{)/m;
+        if (!signaturePattern.test(result)) {
+          throw new Error("No se reconoce la firma de handleShareIntent.");
+        }
+        result = result.replace(
+          signaturePattern,
+          "$1// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n$1$2"
+        );
+      }
+    }
+    if (!result.includes(handleLogLine)) {
+      throw new Error("Falta el log de handleShareIntent sin actividad.");
+    }
+  } else {
+    const signaturePattern =
+      /^([ \t]*)(private[ \t]+)?fun handleShareIntent\(intent: Intent\)[ \t]*\{/gm;
+    const signatureMatches = Array.from(result.matchAll(signaturePattern));
+    if (signatureMatches.length !== 1) {
+      throw new Error(
+        "No se reconoce una única función handleShareIntent. Coincidencias: " +
+        signatureMatches.length
+      );
+    }
+    result = result.replace(signaturePattern, function(match, indent, modifier) {
+      return indent +
+        "// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n" +
+        indent +
+        (modifier || "") +
+        signatureWithParam + "\n" +
+        indent + "    " + handleLogLine;
+    });
   }
 
-  result = result.replace(signaturePattern, function(match, indent, modifier) {
-    return indent +
-      "// OCR_NO_RELAUNCH_ON_NEW_INTENT\n" +
-      indent +
-      (modifier || "") +
-      "fun handleShareIntent(intent: Intent, fromNewIntent: Boolean = false) {";
-  });
-
-  const activityLine = "val activity = instance?.currentActivity";
-  if (countText(result, activityLine) !== 1) {
-    throw new Error("No se reconoce una única obtención de currentActivity.");
+  // 4) OnNewIntent: log visible en release y origen en el log de
+  //    handleShareIntent. La raíz recibe aquí el share en caliente
+  //    tras la entrega de la puerta intrusa.
+  if (result.includes(oldNewIntentLogLine)) {
+    result = result.replace(oldNewIntentLogLine, newIntentLogLine);
   }
-  const coldCondition = "if (activity != null && !activity.isTaskRoot) {";
-  result = replaceKotlinIfBlock(
-    result,
-    coldCondition,
-    indent =>
-      indent + handleLogLine + "\n" + buildTaskRedirectBlock(indent),
-    "redirección a tarea propia"
+  // Normalizar la indentación del bloque ya parcheado (versiones
+  // anteriores lo dejaban a 4 espacios) para converger al mismo
+  // resultado venga de la versión que venga.
+  result = result.replace(
+    /^([ \t]*)OnNewIntent \{\n[ \t]+(Log\.i\("OCRShareIntent", "OnNewIntent recibido[^\n]*)\n[ \t]+handleShareIntent\(it, fromNewIntent = true\)\n[ \t]*\}/gm,
+    function(match, indent, logLine) {
+      const inner = indent + "    ";
+      return (
+        indent + "OnNewIntent {\n" +
+        inner + logLine + "\n" +
+        inner + "handleShareIntent(it, fromNewIntent = true)\n" +
+        indent + "}"
+      );
+    }
   );
-  const newIntentPattern =
-    /^([ \t]*)OnNewIntent \{\n\1([ \t]+)handleShareIntent\(it\)\n\1\}/gm;
-
-  const newIntentMatches = Array.from(result.matchAll(newIntentPattern));
-
-  if (newIntentMatches.length !== 1) {
-    throw new Error(
-      "No se reconoce un único bloque OnNewIntent. Coincidencias: " +
-      newIntentMatches.length
-    );
+  if (!result.includes("handleShareIntent(it, fromNewIntent = true)")) {
+    const newIntentPattern =
+      /^([ \t]*)OnNewIntent \{\n[ \t]+handleShareIntent\(it\)\n[ \t]*\}/gm;
+    const newIntentMatches = Array.from(result.matchAll(newIntentPattern));
+    if (newIntentMatches.length !== 1) {
+      throw new Error(
+        "No se reconoce un único bloque OnNewIntent. Coincidencias: " +
+        newIntentMatches.length
+      );
+    }
+    result = result.replace(newIntentPattern, function(match, indent) {
+      const inner = indent + "    ";
+      return indent +
+        "OnNewIntent {\n" +
+        inner +
+        newIntentLogLine + "\n" +
+        inner +
+        "handleShareIntent(it, fromNewIntent = true)\n" +
+        indent +
+        "}";
+    });
   }
 
-  result = result.replace(newIntentPattern, function(match, indent, inner) {
-    return indent +
-      "OnNewIntent {\n" +
-      inner +
-      newIntentLogLine + "\n" +
-      inner +
-      "handleShareIntent(it, fromNewIntent = true)\n" +
-      indent +
-      "}";
-  });
-
-  validateHot();
+  const valid =
+    result.includes(MODULE_NO_REDIRECT_MARKER) &&
+    result.includes(signatureWithParam) &&
+    result.includes(handleLogLine) &&
+    result.includes(newIntentLogLine) &&
+    result.includes("handleShareIntent(it, fromNewIntent = true)") &&
+    !result.includes("OCR_NO_RELAUNCH_ON_NEW_INTENT") &&
+    !result.includes("handleShareIntent(intent, fromNewIntent = true)");
+  if (!valid) {
+    throw new Error("La validación del parche sin redirección ha fallado.");
+  }
 
   return result;
 }
+
 
 function applyListenerPatch(source) {
   const marker = "OCR_SHARE_INTENT_LISTENER_FIRST";
@@ -959,6 +1085,28 @@ function applyConsumeAndMovePatch(source) {
 }
 
 module.exports = function withSafeShareIntent(config) {
+  // Puerta intrusa en el MainActivity generado, antes de
+  // super.onCreate: la intrusa nunca monta JS (ver
+  // buildMainActivityGate). El mod peligroso de abajo parchea el
+  // módulo expo-share-intent en node_modules, ya sin redirección.
+  config = withMainActivity(config, (config) => {
+    if (config.modResults.language !== "kt") {
+      throw new Error(
+        "MainActivity no es Kotlin (language=" +
+          config.modResults.language +
+          "); no se puede insertar la puerta intrusa."
+      );
+    }
+    const original = config.modResults.contents;
+    config.modResults.contents = applyMainActivityGate(original);
+    console.log(
+      config.modResults.contents === original
+        ? "[OCR] Puerta intrusa de MainActivity ya estaba aplicada"
+        : "[OCR] Puerta intrusa de MainActivity aplicada"
+    );
+    return config;
+  });
+
   return withDangerousMod(config, [
     "android",
     async (config) => {
@@ -999,7 +1147,7 @@ module.exports = function withSafeShareIntent(config) {
 
       let kotlinUpdated = applyConsumeAndMovePatch(applyPatch(kotlinOriginal));
       kotlinUpdated = applySingletonIdentityPatch(kotlinUpdated);
-      validateTaskRedirectPatch(kotlinUpdated);
+      validateNoModuleRedirect(kotlinUpdated);
       assertBalancedKotlinBraces(kotlinUpdated);
       const hookUpdated = applyListenerPatch(hookOriginal);
 

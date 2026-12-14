@@ -471,6 +471,32 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
         }
       : null;
 
+  // Puertas del diálogo visibles en logcat release (sin __DEV__):
+  // cada cambio de las señales que derivan el diálogo deja una
+  // línea, así un bugreport distingue "intent no llegó" de
+  // "llegó pero isReady/prompt/diálogo genérico lo retuvo" y de
+  // "diálogo derivado y visible". Solo registra; no altera estado
+  // ni el estilo de toasts.
+  const shareDialogId = shareDialog?.id ?? null;
+  const pendingCsvId = pendingCsv?.id ?? null;
+  const sharePromptId = sharePrompt?.id ?? null;
+  const shareResultId = shareResult?.id ?? null;
+  const genericDialogId = dialog?.id ?? null;
+  useEffect(() => {
+    console.log(
+      `[OCR][SHARE][GATE] inst=${instanceId} isReady=${isReady} hasShareIntent=${hasShareIntent} pending=${pendingCsvId ? pendingCsvId.split("-").pop() : "-"} prompt=${sharePromptId ? sharePromptId.split("-").pop() : "-"} result=${shareResultId ? shareResultId.split("-").pop() : "-"} genericDialog=${genericDialogId ?? "-"} shareDialog=${shareDialogId ?? "-"}`
+    );
+  }, [
+    instanceId,
+    isReady,
+    hasShareIntent,
+    pendingCsvId,
+    sharePromptId,
+    shareResultId,
+    genericDialogId,
+    shareDialogId,
+  ]);
+
   const initialInsets = initialWindowMetrics?.insets ?? DEFAULT_WEB_INSETS;
   const initialFrame = initialWindowMetrics?.frame ?? DEFAULT_WEB_FRAME;
 
