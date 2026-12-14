@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { withDangerousMod, withMainActivity } = require("@expo/config-plugins");
+const { AndroidConfig, withAndroidManifest, withDangerousMod } = require("@expo/config-plugins");
 
 const oldSignature = `        @SuppressLint("Range")
         private fun getFileInfo(uri: Uri): Map<String, String?> {`;
@@ -363,169 +363,389 @@ function applyNotifyNullGuardPatch(source) {
 }
 
 
-// Puerta de actividad intrusa ANTES de la superficie React
-// (2026-12-14, mismo diseño aprobado para LPD). Causa raíz probada
-// con vídeo + bugreport: el selector de compartir entrega el
-// ACTION_SEND dentro de la tarea emisora, sin FLAG_ACTIVITY_NEW_TASK
-// (con NEW_DOCUMENT|MULTIPLE_TASK|FORWARD_RESULT), y Android crea
-// una segunda MainActivity intrusa dentro de esa tarea ajena pese a
-// launchMode singleTask: singleTask no impide una instancia en tarea
-// ajena si el intent no pide tarea nueva.
+// Actividad trampolín de share-intent (2026-12-14, solución
+// definitiva aprobada). Causa raíz probada con vídeo + bugreports:
+// el selector de compartir entrega el ACTION_SEND dentro de la
+// tarea emisora, sin FLAG_ACTIVITY_NEW_TASK (con
+// NEW_DOCUMENT|MULTIPLE_TASK|FORWARD_RESULT), y Android crea una
+// segunda MainActivity intrusa dentro de esa tarea ajena pese a
+// launchMode singleTask: singleTask no impide una instancia en
+// tarea ajena si el intent no pide tarea nueva. Esa intrusa monta
+// una segunda superficie React/RootLayout en el mismo proceso,
+// contamina el contenedor global de navegación y produce diálogos
+// duplicados, mapa muerto tras importar y atrás revelando la
+// emisora.
 //
-// La versión anterior redirigía dentro de handleShareIntent del
-// módulo expo-share-intent, pero eso solo corre cuando JS ya arrancó
-// en la intrusa: montaba una segunda superficie React/RootLayout en
-// el mismo proceso, contaminaba la navegación y a veces dejaba el
-// diálogo ausente en frío o el mapa muerto en caliente. Por eso la
-// puerta se mueve a MainActivity.onCreate, antes de super.onCreate:
-// si la actividad no es raíz de su tarea y la acción es compartir,
-// relanza el intent explícito a su propio componente con
-// NEW_TASK|CLEAR_TOP|SINGLE_TOP, concede la lectura del CSV y se
-// cierra con finish() sin llamar a super. La intrusa nunca monta
-// JS, nunca arma el singleton (el listener de ciclo de vida de
-// expo-share-intent corre dentro de super.onCreate) y nunca emite.
+// Los intentos de interceptar en MainActivity.onCreate están
+// descartados con evidencia en dispositivo: finish() sin
+// super.onCreate crashea siempre con SuperNotCalledException, y
+// super.onCreate()+finish() tampoco sirve porque en Expo SDK 57
+// toda la superficie React se monta dentro de super.onCreate().
 //
-// NEW_TASK busca la tarea de la propia afinidad (la de la raíz
-// superviviente, si existe; si no, crea una nueva): la intrusa vive
-// en la tarea emisora, de otra afinidad, así que CLEAR_TOP limpia
-// lo que haya sobre la raíz propia y el intent se entrega a esa
-// raíz como onNewIntent (SINGLE_TOP/singleTask), nunca a la
-// intrusa. En frío, la actividad creada es raíz de su tarea, arma
-// el singleton y JS lo recoge con getShareIntent. Sin bucle: solo
-// redirige la actividad no raíz con share; la raíz procesa normal.
+// La solución es que el SEND nunca llegue a MainActivity desde el
+// selector: el único filtro ACTION_SEND CSV del manifiesto vive
+// en ShareIntentTrampolineActivity, una actividad Kotlin plana
+// (android.app.Activity, sin React, sin setContentView) generada
+// por este plugin en el paquete de la app. El selector la crea en
+// la tarea emisora, pero al no ser ReactActivity no monta JS, no
+// arma el singleton de expo-share-intent (su listener de ciclo de
+// vida solo corre en ReactActivity) y no emite nada. Valida que
+// es ACTION_SEND con uno de los 4 MIME CSV registrados, reenvía
+// una copia explícita a MainActivity con
+// NEW_TASK|CLEAR_TOP|SINGLE_TOP y permiso de lectura, y se cierra
+// con finish() tras un super.onCreate() normal.
 //
-// No se usa ActivityManager.AppTask.startActivity(): probado en
-// bugreport que Android lo rechaza siempre cuando la raíz de la
-// tarea destino es la misma MainActivity singleTask (3/3). Esa rama
-// se retiró y no debe reintroducirse. Tampoco hay plan B de
-// procesar en sitio: si el relanzamiento fallara, se registra el
-// error y la intrusa se cierra igual, sin montar una segunda raíz.
+// Frío (caso principal, destino cerrada): NEW_TASK crea la tarea
+// propia con MainActivity como raíz; el listener arma el
+// singleton con el intent y JS lo recoge con getShareIntent tras
+// instalar los listeners (parche listener-first), diálogo a la
+// primera tras force-stop. Caliente: NEW_TASK busca la tarea de
+// la afinidad propia (la trampolín vive en la emisora, de otra
+// afinidad), CLEAR_TOP limpia lo que haya sobre la raíz
+// superviviente y el intent le llega como onNewIntent, una sola
+// vez, a la única superficie React existente. Sin bucle: el
+// reenvío es explícito a MainActivity y MainActivity ya no tiene
+// filtro SEND, así que nada vuelve a la trampolín.
 //
-// Permiso de lectura del CSV: el intent reenviado es copia del
-// original (conserva data/type/extras/ClipData), lleva
-// FLAG_GRANT_READ_URI_PERMISSION y además se concede el permiso
-// explícitamente con grantUriPermission para la URI de data,
-// EXTRA_STREAM y ClipData. El destino es el mismo paquete/UID, así
-// que el permiso concedido al compartir sobrevive al relanzamiento.
+// Permiso de lectura del CSV: los grants de URI de Android son
+// por UID, no por actividad, y trampolín y MainActivity comparten
+// UID, así que el permiso concedido por el selector sobrevive al
+// reenvío. Aun así el intent reenviado es copia del original
+// (conserva data/tipo/extras/ClipData), lleva
+// FLAG_GRANT_READ_URI_PERMISSION y la trampolín concede el
+// permiso explícitamente con grantUriPermission para la URI de
+// data, EXTRA_STREAM y ClipData. Se retiran los flags que ataban
+// la instancia a la tarea emisora o que contaminarían la tarea
+// propia (NEW_DOCUMENT, MULTIPLE_TASK, FORWARD_RESULT,
+// PREVIOUS_IS_TOP, CLEAR_TASK, NO_HISTORY, EXCLUDE_FROM_RECENTS,
+// TASK_ON_HOME, REORDER_TO_FRONT, LAUNCHED_FROM_HISTORY) y los
+// grants que no hacen falta (escritura, persistente, prefijo).
+//
+// Manifiesto de la trampolín: exported=true (la invoca el
+// selector), launchMode standard (cada SEND crea una instancia
+// efímera que se cierra en onCreate), taskAffinity propia
+// distinta de la de MainActivity, excludeFromRecents y noHistory
+// (no deja tarea ni entrada en Recientes), tema translúcido sin
+// preview y el mismo label/icono que MainActivity para que la
+// única entrada del selector se vea igual que antes. Alcance:
+// solo SEND CSV como estaba registrado; sin SEND_MULTIPLE ni
+// VIEW nuevos. Los deep-links de scheme/OAuth (VIEW en
+// MainActivity) y MAIN/LAUNCHER no se tocan.
+//
+// expo-share-intent se configura con disableAndroid:true en
+// app.config.ts: verificado en 8.0.1 que eso solo salta sus mods
+// de manifiesto (filtros SEND en MainActivity y atributos
+// launchMode), sin desactivar el módulo nativo, que sigue
+// llegando por autolinking (expo-module.config.json). Como
+// defensa verificada, el mod de manifiesto de este plugin además
+// retira cualquier acción SEND/SEND_MULTIPLE que quedara en
+// MainActivity y comprueba que el SEND CSV queda solo en la
+// trampolín; si no cuadra, el prebuild falla en vez de generar
+// una APK con dos entradas en el selector.
 //
 // El módulo expo-share-intent ya no redirige ni clasifica por
 // actividad actual: a handleShareIntent solo llega la raíz (frío
 // por getShareIntent, caliente por onNewIntent). Se conservan el
-// singleton, el consumo del intent, la cola de un hueco, el diálogo
-// desde estado y los toasts explicativos.
-const MAIN_ACTIVITY_GATE_MARKER = "OCR_INTRUDER_GATE_MAIN_ACTIVITY";
+// singleton, el consumo del intent, la cola de un hueco, el
+// diálogo desde estado y los toasts explicativos.
 const MODULE_NO_REDIRECT_MARKER = "OCR_NO_REDIRECT_IN_MODULE";
+const TRAMPOLINE_ACTIVITY_NAME = ".ShareIntentTrampolineActivity";
+const TRAMPOLINE_THEME_NAME = "ShareIntentTrampolineTheme";
+const CSV_MIME_TYPES = [
+  "text/csv",
+  "application/csv",
+  "application/vnd.ms-excel",
+  "text/comma-separated-values",
+];
 
-function buildMainActivityGate(indent) {
-  const i = indent;
-  const i2 = indent + "    ";
-  const i3 = indent + "        ";
-  const i4 = indent + "            ";
-  return [
-    i + "// " + MAIN_ACTIVITY_GATE_MARKER + ": puerta intrusa antes de",
-    i + "// super.onCreate. Si esta MainActivity no es raíz de su tarea",
-    i + "// y trae un share, es la intrusa creada por el selector en la",
-    i + "// tarea emisora: entregar a la raíz propia y cerrarse sin",
-    i + "// montar JS ni armar el singleton de expo-share-intent.",
-    i + "val ocrShareIntent = intent",
-    i + "if (!isTaskRoot && ocrShareIntent?.type != null && (ocrShareIntent.action == android.content.Intent.ACTION_SEND || ocrShareIntent.action == android.content.Intent.ACTION_SEND_MULTIPLE || ocrShareIntent.action == android.content.Intent.ACTION_VIEW)) {",
-    i2 + 'android.util.Log.i("OCRShareIntent", "decision=puerta-intrusa-antes-de-react taskId=" + taskId + " isTaskRoot=false action=" + ocrShareIntent.action + " type=" + ocrShareIntent.type + " flags=" + ocrShareIntent.flags)',
-    i2 + "val ocrPackageName = packageName",
-    i2 + "val ocrComponentName = javaClass.name",
-    i2 + "val forwardedIntent = android.content.Intent(ocrShareIntent).apply {",
-    i3 + "component = android.content.ComponentName(ocrPackageName, ocrComponentName)",
-    i3 + "// Fuera los flags que ataban la instancia a la tarea",
-    i3 + "// emisora; dentro tarea propia y permiso de lectura.",
-    i3 + "flags = (flags and (android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT or android.content.Intent.FLAG_ACTIVITY_MULTIPLE_TASK or android.content.Intent.FLAG_ACTIVITY_FORWARD_RESULT or android.content.Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP).inv()) or android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION",
-    i2 + "}",
-    i2 + "// Conceder lectura explícita de las URIs compartidas para",
-    i2 + "// que el permiso sobreviva al relanzamiento a la raíz.",
-    i2 + "val sharedUris = mutableListOf<android.net.Uri>()",
-    i2 + "ocrShareIntent.data?.let { sharedUris.add(it) }",
-    i2 + "when (val stream = ocrShareIntent.extras?.get(android.content.Intent.EXTRA_STREAM)) {",
-    i3 + "is android.net.Uri -> sharedUris.add(stream)",
-    i3 + "is ArrayList<*> -> stream.filterIsInstance<android.net.Uri>().forEach { sharedUris.add(it) }",
-    i2 + "}",
-    i2 + "ocrShareIntent.clipData?.let { clip ->",
-    i3 + "for (index in 0 until clip.itemCount) {",
-    i4 + "clip.getItemAt(index).uri?.let { sharedUris.add(it) }",
-    i3 + "}",
-    i2 + "}",
-    i2 + "for (uri in sharedUris) {",
-    i3 + "try {",
-    i4 + "grantUriPermission(ocrPackageName, uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)",
-    i3 + "} catch (error: Exception) {",
-    i4 + 'android.util.Log.w("OCRShareIntent", "grantUriPermission fallo para URI compartida", error)',
-    i3 + "}",
-    i2 + "}",
-    i2 + "try {",
-    i3 + "startActivity(forwardedIntent)",
-    i3 + 'android.util.Log.i("OCRShareIntent", "decision=intrusa-entregada-a-raiz-propia origenTaskId=" + taskId)',
-    i2 + "} catch (error: Exception) {",
-    i3 + 'android.util.Log.e("OCRShareIntent", "decision=fallo-puerta-intrusa origenTaskId=" + taskId, error)',
-    i2 + "}",
-    i2 + "// Sin super.onCreate y sin plan B en sitio: la intrusa se",
-    i2 + "// cierra siempre y nunca monta una segunda superficie React.",
-    i2 + "setIntent(android.content.Intent())",
-    i2 + "finish()",
-    i2 + "return",
-    i + "}",
-    i + 'android.util.Log.i("OCRShareIntent", "decision=" + (if (isTaskRoot) "procesar-en-raiz" else "procesar-no-raiz-sin-share") + " taskId=" + taskId + " isTaskRoot=" + isTaskRoot + " action=" + ocrShareIntent?.action + " type=" + ocrShareIntent?.type + " flags=" + (ocrShareIntent?.flags ?: 0))',
-  ].join("\n");
+function buildTrampolineActivity(packageName) {
+  return `package ${packageName}
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.util.Log
+
+// OCR_SHARE_TRAMPOLINE: actividad trampolín generada por
+// plugins/with-safe-share-intent.js. Es la única actividad con
+// filtro ACTION_SEND CSV: el selector la crea en la tarea
+// emisora, pero al ser una Activity plana sin React no monta JS
+// ni arma el singleton de expo-share-intent. Reenvía el CSV a
+// MainActivity en la tarea propia y se cierra. No editar a mano:
+// se regenera en cada prebuild.
+class ShareIntentTrampolineActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val incoming = intent
+        Log.i(
+            TAG,
+            "decision=trampolin-recibido taskId=" + taskId +
+                " isTaskRoot=" + isTaskRoot +
+                " action=" + incoming?.action +
+                " type=" + incoming?.type +
+                " flags=" + (incoming?.flags ?: 0)
+        )
+        try {
+            if (incoming != null &&
+                incoming.action == Intent.ACTION_SEND &&
+                incoming.type != null &&
+                incoming.type in CSV_MIME_TYPES
+            ) {
+                forwardToMainActivity(incoming)
+                Log.i(TAG, "decision=trampolin-entregado-a-main origenTaskId=" + taskId)
+            } else {
+                // Solo se llega aquí por el filtro SEND CSV del
+                // manifiesto; cualquier otra cosa se descarta sin
+                // abrir la app ni montar React.
+                Log.w(
+                    TAG,
+                    "decision=trampolin-descartado-no-send-csv action=" +
+                        incoming?.action + " type=" + incoming?.type
+                )
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "decision=fallo-trampolin origenTaskId=" + taskId, error)
+        }
+        // Consumir el intent propio y cerrarse siempre: sin
+        // setContentView, sin historia y sin entrada en Recientes.
+        setIntent(Intent())
+        finish()
+    }
+
+    private fun forwardToMainActivity(incoming: Intent) {
+        val forwardedIntent = Intent(incoming).apply {
+            component = ComponentName(
+                this@ShareIntentTrampolineActivity,
+                MainActivity::class.java
+            )
+            // El destino ya es explícito; un selector heredado
+            // podría desviar la resolución.
+            selector = null
+            // Fuera los flags que ataban la instancia a la tarea
+            // emisora o contaminarían la tarea propia; dentro
+            // tarea propia, entrega a la raíz superviviente y
+            // permiso de lectura del CSV.
+            flags = (flags and REMOVE_FLAGS.inv()) or
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
+        grantReadPermission(incoming)
+        startActivity(forwardedIntent)
+    }
+
+    // El grant de URI es por UID y MainActivity comparte UID con
+    // esta actividad, así que el permiso del selector ya
+    // sobrevive; la concesión explícita es defensa en
+    // profundidad para data, EXTRA_STREAM y ClipData.
+    private fun grantReadPermission(incoming: Intent) {
+        val sharedUris = mutableListOf<Uri>()
+        incoming.data?.let { sharedUris.add(it) }
+        when (val stream = incoming.extras?.get(Intent.EXTRA_STREAM)) {
+            is Uri -> sharedUris.add(stream)
+            is ArrayList<*> ->
+                stream.filterIsInstance<Uri>().forEach { sharedUris.add(it) }
+        }
+        incoming.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let { sharedUris.add(it) }
+            }
+        }
+        for (uri in sharedUris) {
+            try {
+                grantUriPermission(
+                    packageName,
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "grantUriPermission fallo para URI compartida", error)
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "OCRShareIntent"
+
+        private val CSV_MIME_TYPES = setOf(
+            "text/csv",
+            "application/csv",
+            "application/vnd.ms-excel",
+            "text/comma-separated-values"
+        )
+
+        private val REMOVE_FLAGS =
+            Intent.FLAG_ACTIVITY_NEW_DOCUMENT or
+                Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                Intent.FLAG_ACTIVITY_FORWARD_RESULT or
+                Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                Intent.FLAG_ACTIVITY_NO_HISTORY or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                Intent.FLAG_ACTIVITY_TASK_ON_HOME or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+    }
+}
+`;
 }
 
-// Inserta la puerta al principio de MainActivity.onCreate, antes de
-// setTheme/super.onCreate de la plantilla Expo. Idempotente: si el
-// marcador ya está, valida que la puerta sigue completa y no toca
-// nada. Si la plantilla cambia y onCreate no se reconoce una única
-// vez, falla en prebuild en vez de generar una APK sin puerta.
-function applyMainActivityGate(source) {
-  if (source.includes(MAIN_ACTIVITY_GATE_MARKER)) {
-    const required = [
-      "decision=puerta-intrusa-antes-de-react",
-      "decision=intrusa-entregada-a-raiz-propia",
-      '"procesar-en-raiz"',
-      "val forwardedIntent = android.content.Intent(ocrShareIntent).apply {",
-      "android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION",
-      "grantUriPermission(ocrPackageName, uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)",
-      "startActivity(forwardedIntent)",
-      "finish()",
-    ];
-    for (const token of required) {
-      if (!source.includes(token)) {
-        throw new Error("Puerta intrusa de MainActivity incompleta: falta " + token);
-      }
-    }
-    const gateIndex = source.indexOf(MAIN_ACTIVITY_GATE_MARKER);
-    const superIndex = source.indexOf("super.onCreate");
-    if (superIndex < 0 || gateIndex > superIndex) {
-      throw new Error("La puerta intrusa debe ir antes de super.onCreate.");
-    }
-    return source;
+const TRAMPOLINE_STYLES_XML = `<?xml version="1.0" encoding="utf-8"?>
+<!-- OCR_SHARE_TRAMPOLINE: tema de la actividad trampolín de
+     share-intent, generado por plugins/with-safe-share-intent.js.
+     Translúcido, sin preview y sin dim: la trampolín se cierra en
+     onCreate y no debe verse nada. No editar a mano. -->
+<resources>
+    <style name="${TRAMPOLINE_THEME_NAME}" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>
+`;
+
+function intentFilterActions(intentFilter) {
+  return (intentFilter.action || []).map(
+    (action) => action.$ && action.$["android:name"]
+  );
+}
+
+// Mueve el filtro SEND CSV de MainActivity a la trampolín en el
+// manifiesto generado y lo verifica: SEND solo en la trampolín
+// (una sola entrada en el selector, con el label/icono de la
+// app), sin SEND_MULTIPLE en ninguna actividad, y MainActivity
+// conservando MAIN/LAUNCHER y los VIEW de deep-links/OAuth.
+// Idempotente: una segunda pasada sobre el mismo manifiesto
+// produce el mismo resultado. Si algo no cuadra, lanza y el
+// prebuild falla en vez de generar una APK incorrecta.
+function applyTrampolineManifest(androidManifest, packageName) {
+  const application =
+    AndroidConfig.Manifest.getMainApplicationOrThrow(androidManifest);
+  const mainActivity =
+    AndroidConfig.Manifest.getMainActivityOrThrow(androidManifest);
+  if (!Array.isArray(application.activity)) {
+    application.activity = [];
   }
 
-  const onCreatePattern =
-    /^([ \t]*)override fun onCreate\(savedInstanceState: Bundle\?\) \{[ \t]*$/gm;
-  const matches = Array.from(source.matchAll(onCreatePattern));
-  if (matches.length !== 1) {
+  // Retirar SEND/SEND_MULTIPLE de MainActivity (defensa por si
+  // otro plugin los añadiera; con disableAndroid:true en
+  // expo-share-intent no debería haber ninguno). Se conservan el
+  // resto de acciones de cada filtro: MAIN/LAUNCHER y VIEW de
+  // scheme/OAuth quedan intactos.
+  let removedFromMain = 0;
+  mainActivity["intent-filter"] = (mainActivity["intent-filter"] || [])
+    .map((intentFilter) => {
+      const actions = intentFilter.action || [];
+      const kept = actions.filter((action) => {
+        const name = action.$ && action.$["android:name"];
+        const isShare =
+          name === "android.intent.action.SEND" ||
+          name === "android.intent.action.SEND_MULTIPLE";
+        if (isShare) removedFromMain += 1;
+        return !isShare;
+      });
+      return { ...intentFilter, action: kept };
+    })
+    .filter((intentFilter) => intentFilter.action.length > 0);
+
+  const mainActions = (mainActivity["intent-filter"] || []).flatMap(
+    intentFilterActions
+  );
+  if (!mainActions.includes("android.intent.action.MAIN")) {
     throw new Error(
-      "No se reconoce un único MainActivity.onCreate. Coincidencias: " +
-        matches.length
+      "MainActivity ha perdido la acción MAIN en el manifiesto generado."
     );
   }
-  const match = matches[0];
-  const insertAt = match.index + match[0].length;
-  const gate = buildMainActivityGate(match[1] + "    ");
-  const result =
-    source.slice(0, insertAt) + "\n" + gate + source.slice(insertAt);
-
-  const gateIndex = result.indexOf(MAIN_ACTIVITY_GATE_MARKER);
-  const superIndex = result.indexOf("super.onCreate");
-  if (superIndex < 0 || gateIndex > superIndex) {
-    throw new Error("La puerta intrusa debe ir antes de super.onCreate.");
+  if (
+    mainActions.includes("android.intent.action.SEND") ||
+    mainActions.includes("android.intent.action.SEND_MULTIPLE")
+  ) {
+    throw new Error(
+      "MainActivity sigue teniendo filtro SEND/SEND_MULTIPLE tras la retirada."
+    );
   }
-  kotlinBracePairs(result);
-  return result;
+
+  // Fuera cualquier trampolín de una pasada anterior y dentro la
+  // actual: nunca dos entradas en el selector.
+  application.activity = application.activity.filter(
+    (activity) =>
+      !activity.$ ||
+      activity.$["android:name"] !== TRAMPOLINE_ACTIVITY_NAME
+  );
+
+  // Mismo label/icono que ve el selector para la app: el de
+  // MainActivity si lo declara, si no el de la aplicación.
+  const label =
+    (mainActivity.$ && mainActivity.$["android:label"]) ||
+    (application.$ && application.$["android:label"]) ||
+    "@string/app_name";
+  const icon =
+    (mainActivity.$ && mainActivity.$["android:icon"]) ||
+    (application.$ && application.$["android:icon"]) ||
+    "@mipmap/ic_launcher";
+
+  application.activity.push({
+    $: {
+      "android:name": TRAMPOLINE_ACTIVITY_NAME,
+      "android:exported": "true",
+      "android:launchMode": "standard",
+      "android:taskAffinity": packageName + ".share",
+      "android:excludeFromRecents": "true",
+      "android:noHistory": "true",
+      "android:label": label,
+      "android:icon": icon,
+      "android:theme": "@style/" + TRAMPOLINE_THEME_NAME,
+    },
+    "intent-filter": [
+      {
+        action: [{ $: { "android:name": "android.intent.action.SEND" } }],
+        category: [
+          { $: { "android:name": "android.intent.category.DEFAULT" } },
+        ],
+        data: CSV_MIME_TYPES.map((mimeType) => ({
+          $: { "android:mimeType": mimeType },
+        })),
+      },
+    ],
+  });
+
+  // Verificación final sobre todo el manifiesto de la app: el
+  // SEND CSV vive solo en la trampolín y no hay SEND_MULTIPLE.
+  const sendActivities = application.activity.filter((activity) =>
+    (activity["intent-filter"] || [])
+      .flatMap(intentFilterActions)
+      .includes("android.intent.action.SEND")
+  );
+  const sendMultipleActivities = application.activity.filter((activity) =>
+    (activity["intent-filter"] || [])
+      .flatMap(intentFilterActions)
+      .includes("android.intent.action.SEND_MULTIPLE")
+  );
+  if (
+    sendActivities.length !== 1 ||
+    sendActivities[0].$["android:name"] !== TRAMPOLINE_ACTIVITY_NAME ||
+    sendMultipleActivities.length !== 0
+  ) {
+    throw new Error(
+      "El manifiesto generado no deja el SEND solo en la trampolín " +
+        "(SEND en " +
+        sendActivities.length +
+        " actividades, SEND_MULTIPLE en " +
+        sendMultipleActivities.length +
+        ")."
+    );
+  }
+
+  return removedFromMain;
 }
 
 // Retira del módulo cualquier bloque de actividad no raíz: el
@@ -533,8 +753,9 @@ function applyMainActivityGate(source) {
 // secas), el de versiones anteriores del parche (proceso en sitio o
 // AppTask.startActivity) y el de la versión limpia anterior
 // (redirección NEW_TASK|CLEAR_TOP|SINGLE_TOP dentro de
-// handleShareIntent). Todos son inalcanzables con la puerta en
-// MainActivity y clasificar por actividad actual solo reintroduce
+// handleShareIntent). Todos son inalcanzables con la trampolín
+// (a MainActivity solo llega la raíz) y clasificar por actividad
+// actual solo reintroduce
 // la segunda superficie React que se quiere evitar.
 function removeNonRootBlock(source) {
   const conditions = [
@@ -569,8 +790,8 @@ function removeNonRootBlock(source) {
 
 
 // getShareIntent limpiaba el singleton tras handleShareIntent sin
-// mirar si seguía siendo el mismo objeto. Con la puerta intrusa,
-// la raíz creada en frío re-arma el singleton en onCreate con el
+// mirar si seguía siendo el mismo objeto. Con la trampolín, la
+// raíz creada en frío re-arma el singleton en onCreate con el
 // intent entregado; una limpieza tardía de otro objeto lo
 // borraría y el CSV se perdería. Solo se limpia por identidad.
 function applySingletonIdentityPatch(source) {
@@ -620,7 +841,7 @@ function validateNoModuleRedirect(result) {
     }
   }
   const forbidden = [
-    // Redirección retirada: vive en MainActivity, antes de React.
+    // Redirección retirada: el SEND entra por la trampolín.
     "OCR_TASK_REDIRECT_CLEAN_20261213",
     "OCR_NON_ROOT_PROCESS_IN_PLACE",
     "OCR_PROCESS_IN_PLACE_NO_FORWARD",
@@ -660,9 +881,9 @@ function applyPatch(source) {
   const baseMarker = "OCR_SAFE_SHARE_INTENT_PATCH";
 
   // Sin redirección ni clasificación por actividad actual en el
-  // módulo (2026-12-14): la puerta intrusa vive en
-  // MainActivity.onCreate, antes de super.onCreate y de montar JS
-  // (ver buildMainActivityGate). A handleShareIntent solo llega la
+  // módulo (2026-12-14): el SEND entra por la actividad
+  // trampolín sin React, nunca por MainActivity desde el selector
+  // (ver buildTrampolineActivity). A handleShareIntent solo llega la
   // raíz: en frío por getShareIntent tras armar el singleton, en
   // caliente por onNewIntent. Aquí solo se procesa y se registra.
   // El marcador OCR_NO_RELAUNCH_ON_NEW_INTENT de versiones
@@ -733,13 +954,20 @@ function applyPatch(source) {
     if (countText(result, signatureWithParam) !== 1) {
       throw new Error("No se reconoce una única función handleShareIntent.");
     }
+    // Migrar el comentario de la versión con puerta en
+    // MainActivity para converger al mismo resultado.
+    result = result.replace(
+      MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.",
+      MODULE_NO_REDIRECT_MARKER +
+        ": el SEND entra por la trampolín, no por MainActivity."
+    );
     if (!result.includes(MODULE_NO_REDIRECT_MARKER)) {
       const oldMarkerPattern =
         /^([ \t]*)\/\/ OCR_NO_RELAUNCH_ON_NEW_INTENT[ \t]*\n(?=[ \t]*(?:private[ \t]+)?fun handleShareIntent\()/m;
       if (oldMarkerPattern.test(result)) {
         result = result.replace(
           oldMarkerPattern,
-          "$1// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n"
+          "$1// " + MODULE_NO_REDIRECT_MARKER + ": el SEND entra por la trampolín, no por MainActivity.\n"
         );
       } else {
         const signaturePattern =
@@ -749,7 +977,7 @@ function applyPatch(source) {
         }
         result = result.replace(
           signaturePattern,
-          "$1// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n$1$2"
+          "$1// " + MODULE_NO_REDIRECT_MARKER + ": el SEND entra por la trampolín, no por MainActivity.\n$1$2"
         );
       }
     }
@@ -768,7 +996,7 @@ function applyPatch(source) {
     }
     result = result.replace(signaturePattern, function(match, indent, modifier) {
       return indent +
-        "// " + MODULE_NO_REDIRECT_MARKER + ": la puerta intrusa vive en MainActivity.\n" +
+        "// " + MODULE_NO_REDIRECT_MARKER + ": el SEND entra por la trampolín, no por MainActivity.\n" +
         indent +
         (modifier || "") +
         signatureWithParam + "\n" +
@@ -778,7 +1006,7 @@ function applyPatch(source) {
 
   // 4) OnNewIntent: log visible en release y origen en el log de
   //    handleShareIntent. La raíz recibe aquí el share en caliente
-  //    tras la entrega de la puerta intrusa.
+  //    tras la entrega de la trampolín.
   if (result.includes(oldNewIntentLogLine)) {
     result = result.replace(oldNewIntentLogLine, newIntentLogLine);
   }
@@ -1085,24 +1313,25 @@ function applyConsumeAndMovePatch(source) {
 }
 
 module.exports = function withSafeShareIntent(config) {
-  // Puerta intrusa en el MainActivity generado, antes de
-  // super.onCreate: la intrusa nunca monta JS (ver
-  // buildMainActivityGate). El mod peligroso de abajo parchea el
-  // módulo expo-share-intent en node_modules, ya sin redirección.
-  config = withMainActivity(config, (config) => {
-    if (config.modResults.language !== "kt") {
-      throw new Error(
-        "MainActivity no es Kotlin (language=" +
-          config.modResults.language +
-          "); no se puede insertar la puerta intrusa."
-      );
-    }
-    const original = config.modResults.contents;
-    config.modResults.contents = applyMainActivityGate(original);
+  const packageName = config.android && config.android.package;
+  if (!packageName) {
+    throw new Error(
+      "Falta android.package en la config; no se puede generar la trampolín de share-intent."
+    );
+  }
+
+  // Manifiesto: el filtro SEND CSV vive solo en la trampolín y
+  // MainActivity conserva MAIN/LAUNCHER, VIEW de scheme/OAuth y
+  // singleTask (ver applyTrampolineManifest).
+  config = withAndroidManifest(config, (config) => {
+    const removed = applyTrampolineManifest(config.modResults, packageName);
     console.log(
-      config.modResults.contents === original
-        ? "[OCR] Puerta intrusa de MainActivity ya estaba aplicada"
-        : "[OCR] Puerta intrusa de MainActivity aplicada"
+      "[OCR] Trampolín de share-intent en el manifiesto (SEND solo en " +
+        TRAMPOLINE_ACTIVITY_NAME +
+        (removed > 0
+          ? ", retiradas " + removed + " acciones SEND de MainActivity"
+          : "") +
+        ")"
     );
     return config;
   });
@@ -1246,6 +1475,45 @@ module.exports = function withSafeShareIntent(config) {
           ? "[OCR] Parche listener-first JavaScript ya estaba aplicado"
           : "[OCR] Parche listener-first JavaScript aplicado"
       );
+
+      // Actividad trampolín y su tema en el proyecto Android
+      // generado. Se escriben solo si cambian (idempotente entre
+      // prebuilds sobre el mismo android/).
+      const platformProjectRoot = config.modRequest.platformProjectRoot;
+      const trampolineTarget = path.join(
+        platformProjectRoot,
+        "app",
+        "src",
+        "main",
+        "java",
+        ...packageName.split("."),
+        "ShareIntentTrampolineActivity.kt"
+      );
+      const stylesTarget = path.join(
+        platformProjectRoot,
+        "app",
+        "src",
+        "main",
+        "res",
+        "values",
+        "ocr_share_trampoline_styles.xml"
+      );
+      const generatedFiles = [
+        { target: trampolineTarget, contents: buildTrampolineActivity(packageName) },
+        { target: stylesTarget, contents: TRAMPOLINE_STYLES_XML },
+      ];
+      for (const file of generatedFiles) {
+        const current = fs.existsSync(file.target)
+          ? fs.readFileSync(file.target, "utf8")
+          : null;
+        if (current !== file.contents) {
+          fs.mkdirSync(path.dirname(file.target), { recursive: true });
+          fs.writeFileSync(file.target, file.contents, "utf8");
+          console.log("[OCR] Generado " + path.basename(file.target));
+        } else {
+          console.log("[OCR] Ya estaba generado " + path.basename(file.target));
+        }
+      }
 
       return config;
     },

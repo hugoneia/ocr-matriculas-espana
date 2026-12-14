@@ -93,22 +93,30 @@ const config: ExpoConfig = {
   plugins: [
     "expo-router",
     // singleTask en MainActivity vía plugin propio (mismo que LPD):
-    // sin launchMode, compartir un CSV a OCR ya en ejecución apilaba
-    // una segunda MainActivity sobre la tarea de la otra app ("dos
-    // copias") y al volver atrás podía cerrar la app. La clave
+    // la trampolín de share-intent reenvía el CSV a MainActivity con
+    // NEW_TASK|CLEAR_TOP|SINGLE_TOP y singleTask garantiza que en
+    // caliente se reutiliza la raíz existente (onNewIntent) en vez
+    // de apilar otra MainActivity. La clave
     // android.activityLaunchMode no existe en Expo y se ignoraría
     // (ver plugins/with-main-activity-single-task.js).
     "./plugins/with-main-activity-single-task",
+    // Trampolín de share-intent: el único filtro ACTION_SEND CSV
+    // (text/csv, application/csv, application/vnd.ms-excel,
+    // text/comma-separated-values) vive en una actividad plana sin
+    // React que reenvía a MainActivity en la tarea propia. El
+    // selector nunca crea una MainActivity intrusa en la tarea
+    // emisora (ver plugins/with-safe-share-intent.js).
     "./plugins/with-safe-share-intent",
     [
       "expo-share-intent",
       {
-        androidIntentFilters: [
-          "text/csv",
-          "application/csv",
-          "application/vnd.ms-excel",
-          "text/comma-separated-values",
-        ],
+        // disableAndroid solo salta los mods de manifiesto de
+        // expo-share-intent (filtros SEND en MainActivity y
+        // atributos launchMode), verificado en 8.0.1; el módulo
+        // nativo sigue activo por autolinking y procesa el intent
+        // ya entregado a la raíz. Los filtros SEND los pone la
+        // trampolín, no este plugin.
+        disableAndroid: true,
         disableIOS: true,
       },
     ],
