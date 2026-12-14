@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, AppStateStatus, DeviceEventEmitter, Image, Platform, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 import { Camera, CameraView } from 'expo-camera';
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import TextRecognition from '@react-native-ml-kit/text-recognition';
 import * as Haptics from 'expo-haptics';
 import * as Location from 'expo-location';
@@ -24,6 +24,20 @@ import {
   serializeDetectionCsvRow,
 } from '@/utils/detection-csv';
 import { type NotificationRule } from '@/lib/notification-rules';
+import {
+  buildEvidenceFileName,
+  buildEvidenceId,
+  enqueueEvidence,
+  EVIDENCE_DIRECTORY_NAME,
+  EVIDENCE_QUEUE_STORAGE_KEY,
+  markEvidenceFailed,
+  nextDueEvidence,
+  nextEvidenceRetryAt,
+  parseEvidenceQueue,
+  removeEvidence,
+  serializeEvidenceQueue,
+  type EvidenceQueueEntry,
+} from '@/lib/evidence-queue';
 import { parseStoredDetections, type StoredDetection } from '@/lib/stored-detections';
 import {
   IMPORTED_PLATES_STORAGE_KEY,
@@ -131,18 +145,9 @@ interface CustomToast {
   message: string;
 }
 
-interface DetectionEvidence {
-  photoUri: string;
-  photoWidth: number;
-  photoHeight: number;
-  standardMessage: string;
-  customMessage: string | null;
-  plate: string;
-  date: string;
-  time: string;
-  fileName: string;
-  coordinates: string | null;
-}
+// Evidencia en curso de renderizado en la vista oculta: la entrada
+// persistida de la cola más la URI de su foto en documentos.
+type CurrentEvidence = EvidenceQueueEntry & { photoUri: string };
 
 function isFreshAccurateLocation(location: Location.LocationObject | null): location is Location.LocationObject {
   if (!location) return false;
@@ -174,7 +179,7 @@ export default function HomeScreen() {
   const [isAppActive, setIsAppActive] = useState(AppState.currentState === 'active');
   const [scannerSettings, setScannerSettings] = useState<ScannerSettings>(DEFAULT_SCANNER_SETTINGS);
   const [bypassRegistrationsEnabled, setBypassRegistrationsEnabled] = useState(false);
-  const [detectionEvidence, setDetectionEvidence] = useState<DetectionEvidence | null>(null);
+  const [detectionEvidence, setDetectionEvidence] = useState<CurrentEvidence | null>(null);
   const [evidenceImageLoaded, setEvidenceImageLoaded] = useState(false);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
@@ -186,16 +191,30 @@ export default function HomeScreen() {
   const evidenceViewRef = useRef<View>(null);
   const evidenceCaptureInProgressRef = useRef(false);
   const evidenceCaptureFrameRef = useRef<number | null>(null);
-  // A6: cola FIFO de evidencias (una detección en vídeo puede llegar
-  // mientras se captura la anterior) y temporizador de la espera de 250 ms.
-  const evidenceQueueRef = useRef<DetectionEvidence[]>([]);
-  const evidenceCurrentRef = useRef(false);
+  // Cola persistente de evidencias (lib/evidence-queue.ts): metadatos en
+  // AsyncStorage y fotos en documentos, desacoplada de la captura y la
+  // detección. Salir de Cámara, pasar a segundo plano o cerrar la app no
+  // pierde ninguna pendiente: se reanuda al enfocar Cámara o al arrancar.
+  const evidenceQueueRef = useRef<EvidenceQueueEntry[]>([]);
+  const evidenceQueueLoadedRef = useRef(false);
+  const evidencePersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const evidenceDrainingRef = useRef(false);
+  const evidenceRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const evidenceCounterRef = useRef(0);
+  // Intento en curso: el trabajador espera a que el efecto de captura (o
+  // el onError de la imagen) resuelva con éxito o con el error.
+  const evidenceAttemptRef = useRef<{
+    id: string;
+    resolve: (error: Error | null) => void;
+  } | null>(null);
   const evidenceCaptureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // A7: si el permiso de MediaLibrary ya se denegó en esta sesión, no
-  // volver a pedirlo en cada detección. Aquí solo se comprueba con
-  // getPermissionsAsync(); el permiso se pide al activar el interruptor
-  // "Guardar capturas" en Ajustes.
-  const mediaLibraryPermissionDeniedRef = useRef(false);
+  // Permiso de MediaLibrary cacheado: se comprueba una vez por sesión de
+  // drenaje, nunca en cada detección. Si se deniega, las evidencias
+  // quedan pendientes (con aviso) y la comprobación se resetea al
+  // enfocar Cámara, al volver a primer plano o al reactivar el
+  // interruptor "Guardar capturas", para que concederlo después baste.
+  const mediaLibraryPermissionRef = useRef<'unknown' | 'granted' | 'denied'>('unknown');
+  const evidenceFailureToastAtRef = useRef(0);
   const saveDetectionImageRef = useRef(false);
   const bypassRegistrationsRef = useRef(false);
   const manualGpsEnabledRef = useRef(false);
@@ -456,7 +475,14 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     scannerSettingsRef.current = settings.scannerSettings;
     if (scannerChanged) setScannerSettings(settings.scannerSettings);
 
+    const saveDetectionImageWasEnabled = saveDetectionImageRef.current;
     saveDetectionImageRef.current = settings.saveDetectionImageEnabled;
+    if (settings.saveDetectionImageEnabled && !saveDetectionImageWasEnabled) {
+      // Reactivar el interruptor resetea una denegación cacheada y
+      // reanuda el drenaje de evidencias pendientes.
+      mediaLibraryPermissionRef.current = 'unknown';
+      resumeEvidenceQueue();
+    }
 
     // Fase 2 (B6): no re-escribir el estado si el valor no cambió.
     const bypassChanged = settings.bypassRegistrationsEnabled !== bypassRegistrationsRef.current;
@@ -489,16 +515,192 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     return getFreshLocationForRegistration();
   };
 
-  const dequeueDetectionEvidence = () => {
-    if (evidenceCaptureInProgressRef.current || evidenceCurrentRef.current) return;
-    const next = evidenceQueueRef.current.shift();
-    if (!next) return;
-    evidenceCurrentRef.current = true;
-    setEvidenceImageLoaded(false);
-    setDetectionEvidence(next);
+  // --- Cola persistente de evidencias ---------------------------------
+  // Trabajador independiente del flujo de captura/detección: encolar es
+  // un renombrado síncrono + persistir metadatos en segundo plano, y el
+  // drenaje en serie (una vista oculta) nunca bloquea la detección ni el
+  // GPS. La foto solo se borra tras confirmar el alta en la galería.
+
+  const getEvidenceDirectory = () => new Directory(Paths.document, EVIDENCE_DIRECTORY_NAME);
+
+  const ensureEvidenceDirectory = () => {
+    const directory = getEvidenceDirectory();
+    if (!directory.exists) directory.create({ intermediates: true, idempotent: true });
+    return directory;
   };
 
-  const scheduleDetectionEvidence = async (
+  // Persistencia serializada en cadena: escrituras en orden, sin esperar
+  // en el flujo de detección (fire-and-forget encadenado).
+  const persistEvidenceQueue = () => {
+    const snapshot = serializeEvidenceQueue(evidenceQueueRef.current);
+    evidencePersistChainRef.current = evidencePersistChainRef.current
+      .then(() => AsyncStorage.setItem(EVIDENCE_QUEUE_STORAGE_KEY, snapshot))
+      .catch((error) => {
+        console.error('[OCR][EVIDENCE] No se pudo persistir la cola de evidencias:', error);
+      });
+  };
+
+  const notifyEvidenceFailure = (message: string) => {
+    // Aviso con el toast estándar existente (estilo intacto), como mucho
+    // uno cada 30 s para no tapar los avisos de detección en vídeo.
+    const now = Date.now();
+    if (now - evidenceFailureToastAtRef.current < 30_000) return;
+    evidenceFailureToastAtRef.current = now;
+    showStandardToast(message, 'error');
+  };
+
+  const scheduleEvidenceRetryTimer = () => {
+    if (evidenceRetryTimerRef.current) clearTimeout(evidenceRetryTimerRef.current);
+    evidenceRetryTimerRef.current = null;
+    const retryAt = nextEvidenceRetryAt(evidenceQueueRef.current, Date.now());
+    if (retryAt === null) return;
+    const delay = Math.max(0, retryAt - Date.now());
+    if (delay === 0) return;
+    evidenceRetryTimerRef.current = setTimeout(() => {
+      evidenceRetryTimerRef.current = null;
+      resumeEvidenceQueue();
+    }, delay);
+  };
+
+  const ensureMediaLibraryPermission = async (): Promise<boolean> => {
+    if (mediaLibraryPermissionRef.current === 'granted') return true;
+    if (mediaLibraryPermissionRef.current === 'denied') return false;
+    try {
+      const permission = await MediaLibrary.getPermissionsAsync(true, ['photo']);
+      const granted = permission.status === 'granted';
+      mediaLibraryPermissionRef.current = granted ? 'granted' : 'denied';
+      if (!granted) {
+        console.warn(
+          `[OCR][EVIDENCE] Permiso de galería no concedido; ${evidenceQueueRef.current.length} evidencia(s) quedan pendientes.`,
+        );
+        notifyEvidenceFailure('Sin permiso de galería: capturas pendientes de guardar');
+      }
+      return granted;
+    } catch (error) {
+      console.error('[OCR][EVIDENCE] Error comprobando el permiso de galería:', error);
+      return false;
+    }
+  };
+
+  // Un intento de guardado: renderiza la entrada en la vista oculta y
+  // espera a que el efecto de captura confirme o falle. Nunca descarta:
+  // el error vuelve al trabajador, que programa el reintento.
+  const attemptEvidenceSave = (entry: EvidenceQueueEntry): Promise<Error | null> =>
+    new Promise((resolve) => {
+      const photoFile = new File(getEvidenceDirectory(), entry.photoFileName);
+      if (!photoFile.exists) {
+        resolve(new Error(`Foto de evidencia no encontrada: ${entry.photoFileName}`));
+        return;
+      }
+      evidenceAttemptRef.current = { id: entry.id, resolve };
+      setEvidenceImageLoaded(false);
+      setDetectionEvidence({ ...entry, photoUri: photoFile.uri });
+    });
+
+  const drainEvidenceQueue = async () => {
+    if (evidenceDrainingRef.current || Platform.OS === 'web') return;
+    if (!evidenceQueueLoadedRef.current) return;
+    evidenceDrainingRef.current = true;
+    try {
+      while (true) {
+        const next = nextDueEvidence(evidenceQueueRef.current, Date.now());
+        if (!next) break;
+        if (!(await ensureMediaLibraryPermission())) break;
+
+        const error = await attemptEvidenceSave(next);
+        if (error === null) {
+          evidenceQueueRef.current = removeEvidence(evidenceQueueRef.current, next.id);
+          persistEvidenceQueue();
+          // Alta en galería confirmada: ahora sí se borra la foto, sin
+          // esperar el borrado para pasar a la siguiente evidencia.
+          void deleteTempFile(new File(getEvidenceDirectory(), next.photoFileName).uri);
+          console.log(
+            `[OCR][EVIDENCE] guardada id=${next.id} matricula=${next.plate} restantes=${evidenceQueueRef.current.length}`,
+          );
+        } else {
+          const failure = markEvidenceFailed(evidenceQueueRef.current, next.id, Date.now());
+          evidenceQueueRef.current = failure.entries;
+          if (failure.exhausted) {
+            // Último recurso tras agotar reintentos: retirar SOLO con
+            // aviso visible y log, nunca en silencio.
+            evidenceQueueRef.current = removeEvidence(evidenceQueueRef.current, next.id);
+            void deleteTempFile(new File(getEvidenceDirectory(), next.photoFileName).uri);
+            console.error(
+              `[OCR][EVIDENCE] fallida definitiva id=${next.id} matricula=${next.plate} intentos=${failure.attempts} cola=${evidenceQueueRef.current.length}:`,
+              error,
+            );
+            evidenceFailureToastAtRef.current = 0;
+            notifyEvidenceFailure(`No se pudo guardar la captura de ${next.plate}`);
+          } else {
+            console.warn(
+              `[OCR][EVIDENCE] fallida id=${next.id} matricula=${next.plate} intento=${failure.attempts} reintentoEn=${Math.round(failure.retryDelayMs / 1_000)}s cola=${evidenceQueueRef.current.length}:`,
+              error,
+            );
+            notifyEvidenceFailure('No se pudo guardar una captura; se reintentará');
+          }
+          persistEvidenceQueue();
+        }
+      }
+    } finally {
+      evidenceDrainingRef.current = false;
+      scheduleEvidenceRetryTimer();
+    }
+  };
+
+  const resumeEvidenceQueue = () => {
+    void drainEvidenceQueue();
+  };
+
+  // Carga la cola persistida (arranque de la app / primer montaje de
+  // Cámara) fusionándola con lo encolado mientras cargaba, y reanuda el
+  // drenaje. Las fotos huérfanas sin metadatos se registran, no se borran.
+  const loadEvidenceQueue = async () => {
+    if (evidenceQueueLoadedRef.current || Platform.OS === 'web') {
+      resumeEvidenceQueue();
+      return;
+    }
+    try {
+      const stored = parseEvidenceQueue(
+        await AsyncStorage.getItem(EVIDENCE_QUEUE_STORAGE_KEY),
+      );
+      let merged = stored;
+      evidenceQueueRef.current.forEach((entry) => {
+        merged = enqueueEvidence(merged, entry);
+      });
+      evidenceQueueRef.current = merged;
+      evidenceQueueLoadedRef.current = true;
+      if (merged.length > 0) {
+        console.log(`[OCR][EVIDENCE] cola recuperada pendientes=${merged.length}`);
+      }
+      try {
+        const directory = getEvidenceDirectory();
+        if (directory.exists) {
+          const known = new Set(merged.map((entry) => entry.photoFileName));
+          const orphans = directory
+            .list()
+            .filter((item) => item instanceof File && !known.has(item.name));
+          if (orphans.length > 0) {
+            console.warn(
+              `[OCR][EVIDENCE] ${orphans.length} foto(s) de evidencia sin metadatos en documentos; se conservan sin borrar.`,
+            );
+          }
+        }
+      } catch (error) {
+        console.warn('[OCR][EVIDENCE] No se pudo revisar el directorio de evidencias:', error);
+      }
+      persistEvidenceQueue();
+    } catch (error) {
+      console.error('[OCR][EVIDENCE] No se pudo cargar la cola de evidencias:', error);
+      evidenceQueueLoadedRef.current = true;
+    }
+    resumeEvidenceQueue();
+  };
+
+  // Encola la evidencia de una detección CON registro transfiriendo la
+  // propiedad de la foto: renombrado síncrono a documentos (sin copiar
+  // bytes ni esperar en detección). Devuelve true si la cola se quedó la
+  // foto (el llamador ya no debe borrarla).
+  const enqueueDetectionEvidence = (
     photoUri: string,
     photoWidth: number,
     photoHeight: number,
@@ -506,41 +708,28 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     customMessage: string | null,
     plate: string,
     location: Location.LocationObject | null,
-  ) => {
-    if (!saveDetectionImageRef.current || Platform.OS === 'web') return;
-    // A7: denegación cacheada en la sesión: no volver a pedir el permiso
-    // en cada detección.
-    if (mediaLibraryPermissionDeniedRef.current) return;
-
+  ): boolean => {
+    if (!saveDetectionImageRef.current || Platform.OS === 'web') return false;
     try {
-      const permission = await MediaLibrary.getPermissionsAsync(true, ['photo']);
-      const permissionGranted = permission.status === 'granted';
-
-      if (!permissionGranted) {
-        mediaLibraryPermissionDeniedRef.current = true;
-        console.warn('Permiso para guardar imágenes no concedido.');
-        return;
-      }
-
       const now = new Date();
-      const coordinates = location
-        ? `${location.coords.latitude}, ${location.coords.longitude}`
-        : null;
-
-      const year = now.getFullYear();
-      const month = String(now.getMonth() + 1).padStart(2, '0');
-      const day = String(now.getDate()).padStart(2, '0');
-      const hours = String(now.getHours()).padStart(2, '0');
-      const minutes = String(now.getMinutes()).padStart(2, '0');
-      const seconds = String(now.getSeconds()).padStart(2, '0');
-
-      const timestamp = `${year}${month}${day}${hours}${minutes}${seconds}`;
-      const fileName = `OCRMatriculas-${plate}-${timestamp}.jpg`;
-
-      // A6: encolar la evidencia; si no hay ninguna en curso se muestra
-      // ya, si no espera su turno en la cola FIFO.
-      evidenceQueueRef.current.push({
-        photoUri,
+      evidenceCounterRef.current += 1;
+      const counter = evidenceCounterRef.current;
+      const id = buildEvidenceId(now.getTime(), counter);
+      const photoFileName = `evidence-${id}.jpg`;
+      const destination = new File(ensureEvidenceDirectory(), photoFileName);
+      try {
+        new File(photoUri).moveSync(destination);
+      } catch (moveError) {
+        // Renombrado imposible (p. ej. otro sistema de archivos): copia
+        // síncrona esperada, nunca una copia async sin esperar cuya
+        // fuente se borre en el finally.
+        console.warn('[OCR][EVIDENCE] Renombrado no posible; copia síncrona:', moveError);
+        new File(photoUri).copySync(destination);
+        void deleteTempFile(photoUri);
+      }
+      const entry: EvidenceQueueEntry = {
+        id,
+        photoFileName,
         photoWidth,
         photoHeight,
         standardMessage,
@@ -548,12 +737,25 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
         plate,
         date: now.toLocaleDateString('es-ES'),
         time: now.toLocaleTimeString('es-ES', { hour12: false }),
-        fileName,
-        coordinates,
-      });
-      dequeueDetectionEvidence();
+        fileName: buildEvidenceFileName(plate, now, counter),
+        coordinates: location
+          ? `${location.coords.latitude}, ${location.coords.longitude}`
+          : null,
+        attempts: 0,
+        nextRetryAt: 0,
+        createdAt: now.getTime(),
+      };
+      evidenceQueueRef.current = enqueueEvidence(evidenceQueueRef.current, entry);
+      persistEvidenceQueue();
+      console.log(
+        `[OCR][EVIDENCE] encolada id=${id} matricula=${plate} cola=${evidenceQueueRef.current.length}`,
+      );
+      resumeEvidenceQueue();
+      return true;
     } catch (error) {
-      console.error('Error preparando evidencia de detección:', error);
+      console.error('[OCR][EVIDENCE] No se pudo encolar la evidencia:', error);
+      notifyEvidenceFailure(`No se pudo guardar la captura de ${plate}`);
+      return false;
     }
   };
 
@@ -793,14 +995,13 @@ const saveDetectionForMainList = async (plate: string) => {
     if (!automatic) ensureDetectionVolumeBoosted();
 
     isProcessingRef.current = true;
-    // Foto temporal de la cámara (A8/B2): se borra siempre al terminar
-    // este procesado, una vez hecho el OCR. Si la detección necesita
-    // evidencia, antes se copia a caché y la evidencia usa la copia; el
-    // original se borra igual. Si la copia falla, la evidencia usa el
-    // original y es el efecto de evidencia quien lo borra al guardar.
+    // Foto temporal de la cámara (A8/B2): se borra al terminar este
+    // procesado, una vez hecho el OCR, salvo que la cola de evidencias
+    // se quede su propiedad renombrándola a documentos (detección con
+    // registro e interruptor activo); entonces la borra la cola tras
+    // confirmar el alta en la galería.
     let tempPhotoUri: string | null = null;
-    let evidencePhotoUri: string | null = null;
-    let evidenceNeedsOriginal = false;
+    let evidenceClaimedPhoto = false;
     try {
       const photo = await cameraRef.current.takePictureAsync({
         quality: 0.85,
@@ -923,27 +1124,12 @@ return;
         await saveMatchedPlateWithLocation(detectedPlate, location);
       }
 
-      // Copia de la foto para la evidencia antes de borrar el original:
-      // la evidencia se captura de forma asíncrona después del OCR, así
-      // que necesita su propia copia en caché. Si la copia falla, la
-      // evidencia usa el original y el efecto de evidencia lo borra.
-      if (saveDetectionImageRef.current && Platform.OS !== 'web') {
-        try {
-          const evidenceSrc = new File(
-            Paths.cache,
-            `evidence-src-${detectedPlate}-${Date.now()}.jpg`,
-          );
-          new File(photo.uri).copy(evidenceSrc);
-          evidencePhotoUri = evidenceSrc.uri;
-        } catch (error) {
-          console.warn('No se pudo copiar la foto para la evidencia; se usa el original:', error);
-          evidencePhotoUri = null;
-          evidenceNeedsOriginal = true;
-        }
-      }
-
-      void scheduleDetectionEvidence(
-        evidencePhotoUri ?? photo.uri,
+      // Evidencia solo con registro (sin registro se retornó arriba) y
+      // según el interruptor de ajustes: encolar transfiere la foto a la
+      // cola persistente con un renombrado síncrono, sin copiar bytes ni
+      // esperar permiso/galería en el flujo de detección.
+      evidenceClaimedPhoto = enqueueDetectionEvidence(
+        photo.uri,
         photo.width,
         photo.height,
         standardMessage,
@@ -974,35 +1160,58 @@ console.error('Error during scan:', error);
       // segundo plano, sin esperar al audio). En vídeo el volumen se
       // mantiene subido hasta salir de ese modo.
       if (!automatic) scheduleDetectionVolumeRestore();
-      // Borrar la foto temporal de la cámara tras el OCR. La evidencia,
-      // si la hay, ya tiene su copia en caché; si la copia falló, el
-      // original lo borra el efecto de evidencia al guardar.
-      if (tempPhotoUri && !evidenceNeedsOriginal) void deleteTempFile(tempPhotoUri);
+      // Borrar la foto temporal de la cámara tras el OCR, salvo que la
+      // cola de evidencias se haya quedado su propiedad.
+      if (tempPhotoUri && !evidenceClaimedPhoto) void deleteTempFile(tempPhotoUri);
     }
   };
 
+  // Captura de la evidencia en curso sobre la vista oculta. Resuelve el
+  // intento del trabajador con éxito o error; nunca descarta en silencio
+  // ni borra la foto de origen (eso solo ocurre tras confirmar la
+  // galería, en el trabajador).
   useEffect(() => {
     if (!detectionEvidence || !evidenceImageLoaded) return;
     if (evidenceCaptureInProgressRef.current) return;
 
     evidenceCaptureInProgressRef.current = true;
-
+    const current = detectionEvidence;
     let firstFrame: number | null = null;
     let secondFrame: number | null = null;
+    let settled = false;
+
+    const finishAttempt = (error: Error | null) => {
+      if (settled) return;
+      settled = true;
+      evidenceCaptureInProgressRef.current = false;
+      evidenceCaptureFrameRef.current = null;
+      setDetectionEvidence(null);
+      setEvidenceImageLoaded(false);
+      const attempt = evidenceAttemptRef.current;
+      if (attempt && attempt.id === current.id) {
+        evidenceAttemptRef.current = null;
+        attempt.resolve(error);
+      }
+    };
 
     firstFrame = requestAnimationFrame(() => {
       secondFrame = requestAnimationFrame(async () => {
+        // Espera fija de 250 ms conservada a propósito: onLoad confirma
+        // la decodificación, pero sin verificación en dispositivo no hay
+        // garantía de que dos frames basten para que la imagen y los
+        // textos estén pintados en la vista oculta en un móvil lento.
+        // La pérdida se corrige con la cola persistente, no recortando
+        // esta espera a ciegas.
         await new Promise<void>((resolve) => {
           evidenceCaptureTimeoutRef.current = setTimeout(resolve, 250);
         });
         evidenceCaptureTimeoutRef.current = null;
 
-        // Temporales de la evidencia: se borran en el finally, tanto si
-        // el guardado en galería va bien como si falla.
         let capturedUri: string | null = null;
-        let evidenceFile: File | null = null;
         try {
-          if (!evidenceViewRef.current) return;
+          if (!evidenceViewRef.current) {
+            throw new Error('Vista de evidencia no disponible.');
+          }
 
           capturedUri = await captureRef(evidenceViewRef.current, {
             format: 'jpg',
@@ -1010,30 +1219,30 @@ console.error('Error during scan:', error);
             result: 'tmpfile',
           });
 
-          if (!detectionEvidence.fileName) {
-            throw new Error('No se pudo determinar el nombre de la evidencia.');
+          // Nombre final único (milisegundos + contador) por renombrado
+          // síncrono, sin la segunda copia async sin esperar de antes; si
+          // el renombrado falla se guarda directamente desde la captura.
+          let galleryUri = capturedUri;
+          try {
+            const finalFile = new File(Paths.cache, current.fileName);
+            new File(capturedUri).moveSync(finalFile);
+            galleryUri = finalFile.uri;
+            capturedUri = null;
+          } catch (moveError) {
+            console.warn(
+              '[OCR][EVIDENCE] Renombrado a nombre final no posible; se guarda desde la captura:',
+              moveError,
+            );
           }
 
-          evidenceFile = new File(Paths.cache, detectionEvidence.fileName);
-          new File(capturedUri).copy(evidenceFile);
-
-          await MediaLibrary.createAssetAsync(evidenceFile.uri);
+          await MediaLibrary.createAssetAsync(galleryUri);
+          // Borrado del temporal sin esperar: no retrasa la siguiente
+          // evidencia.
+          void deleteTempFile(galleryUri);
+          finishAttempt(null);
         } catch (error) {
-          console.error('Error guardando evidencia de detección:', error);
-        } finally {
-          // La evidencia ya está en la galería (o falló): borrar la
-          // captura de view-shot, la copia en caché y la foto de origen
-          // (copia de evidencia o, si la copia falló, el original de la
-          // cámara). createAssetAsync ya copió el archivo a la galería.
-          await deleteTempFile(capturedUri);
-          await deleteTempFile(evidenceFile?.uri);
-          await deleteTempFile(detectionEvidence.photoUri);
-          setDetectionEvidence(null);
-          setEvidenceImageLoaded(false);
-          evidenceCaptureInProgressRef.current = false;
-          evidenceCaptureFrameRef.current = null;
-          evidenceCurrentRef.current = false;
-          dequeueDetectionEvidence();
+          void deleteTempFile(capturedUri);
+          finishAttempt(error instanceof Error ? error : new Error(String(error)));
         }
       });
 
@@ -1045,18 +1254,28 @@ console.error('Error during scan:', error);
     return () => {
       if (firstFrame !== null) cancelAnimationFrame(firstFrame);
       if (secondFrame !== null) cancelAnimationFrame(secondFrame);
-      // A6: limpiar el temporizador de 250 ms y resetear el ref en curso,
-      // para que una captura cancelada no bloquee las siguientes.
       if (evidenceCaptureTimeoutRef.current) {
         clearTimeout(evidenceCaptureTimeoutRef.current);
         evidenceCaptureTimeoutRef.current = null;
       }
-      evidenceCaptureInProgressRef.current = false;
+      // Si el efecto se limpia antes de resolver (desmontaje), el intento
+      // se resuelve como fallo reintentable y la entrada sigue en la
+      // cola persistida; no se pierde ni se descarta.
+      if (!settled) {
+        evidenceCaptureInProgressRef.current = false;
+        const attempt = evidenceAttemptRef.current;
+        if (attempt && attempt.id === current.id) {
+          evidenceAttemptRef.current = null;
+          attempt.resolve(new Error('Captura de evidencia interrumpida.'));
+        }
+      }
     };
   }, [detectionEvidence, evidenceImageLoaded]);
 
   useEffect(() => {
     void restoreSavedZoom();
+    // Arranque: recuperar evidencias pendientes de una sesión anterior.
+    void loadEvidenceQueue();
 
     const subscription = AppState.addEventListener('change', (nextAppState: AppStateStatus) => {
       const wasActive = appState.current === 'active';
@@ -1088,6 +1307,11 @@ console.error('Error during scan:', error);
         // vídeo; al volver, reabrirla si se sigue en modo vídeo.
         if (scanModeRef.current === 'video') beginVideoVolumeSession();
         if (isScreenFocusedRef.current) void ensureLocationTracking();
+        // Volver a primer plano: reintentar permiso y drenar pendientes.
+        if (mediaLibraryPermissionRef.current === 'denied') {
+          mediaLibraryPermissionRef.current = 'unknown';
+        }
+        resumeEvidenceQueue();
       }
 
       appState.current = nextAppState;
@@ -1140,6 +1364,11 @@ console.error('Error during scan:', error);
       setIsTorchOn(false);
 
       void applyAllSettings().then(() => preloadScanSound());
+      // Enfocar Cámara: reintentar permiso denegado y drenar pendientes.
+      if (mediaLibraryPermissionRef.current === 'denied') {
+        mediaLibraryPermissionRef.current = 'unknown';
+      }
+      void loadEvidenceQueue();
       void loadRecentDetections();
       void loadImportedPlates();
       void loadScannedPlates();
@@ -1486,16 +1715,21 @@ console.error('Error during scan:', error);
             ]}
             resizeMode="cover"
             onLoad={() => setEvidenceImageLoaded(true)}
-            // C12: sin onError, una imagen que no carga deja la evidencia
-            // colgada: el efecto espera evidenceImageLoaded para siempre
-            // y la cola FIFO no avanza. Al fallar, se descarta la
-            // evidencia y se pasa a la siguiente.
+            // Sin onError, una imagen que no carga dejaría el intento
+            // colgado para siempre. Al fallar se resuelve como error
+            // reintentable y la cola sigue con la siguiente.
             onError={() => {
-              console.warn('No se pudo cargar la imagen de evidencia; se descarta.');
-              evidenceCurrentRef.current = false;
+              // Antes se descartaba en silencio y ni se borraba la
+              // fuente. Ahora el fallo vuelve al trabajador: reintento
+              // con espera y aviso, la foto se conserva en documentos.
+              console.warn('[OCR][EVIDENCE] No se pudo cargar la imagen de evidencia; se reintentará.');
+              const attempt = evidenceAttemptRef.current;
               setDetectionEvidence(null);
               setEvidenceImageLoaded(false);
-              dequeueDetectionEvidence();
+              if (attempt) {
+                evidenceAttemptRef.current = null;
+                attempt.resolve(new Error('No se pudo cargar la imagen de evidencia.'));
+              }
             }}
           />
 
