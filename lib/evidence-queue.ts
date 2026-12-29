@@ -23,6 +23,11 @@ export interface EvidenceQueueEntry {
   photoWidth: number;
   photoHeight: number;
   standardMessage: string;
+  /** Conteo importado de LPD para pintar el toast de registro igual
+   * que en pantalla. Ausente en evidencias encoladas antes. */
+  standardDetections?: number;
+  /** Domicilio HOME: icono casa verde junto al conteo. */
+  standardIsHome?: boolean;
   customMessage: string | null;
   plate: string;
   date: string;
@@ -99,6 +104,16 @@ export function parseEvidenceQueue(raw: string | null): EvidenceQueueEntry[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(isValidEntry).map((entry) => ({
       ...entry,
+      standardDetections:
+        typeof entry.standardDetections === "number" &&
+        Number.isInteger(entry.standardDetections) &&
+        entry.standardDetections > 0
+          ? entry.standardDetections
+          : undefined,
+      standardIsHome:
+        typeof entry.standardIsHome === "boolean"
+          ? entry.standardIsHome
+          : undefined,
       photoWidth: typeof entry.photoWidth === 'number' ? entry.photoWidth : 0,
       photoHeight: typeof entry.photoHeight === 'number' ? entry.photoHeight : 0,
       attempts: typeof entry.attempts === 'number' ? entry.attempts : 0,

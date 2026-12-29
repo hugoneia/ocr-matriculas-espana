@@ -8,6 +8,12 @@ export const IMPORTED_PLATES_STORAGE_KEY = "imported_plates";
 export interface ImportedPlateData {
   fecha: string;
   hora: string;
+  /** Filas válidas de esa matrícula en el CSV importado de LPD.
+   * Ausente en registros guardados antes de esta versión. */
+  detections?: number;
+  /** Domicilio HOME en LPD (columna IS_HOME). Ausente si el CSV
+   * era antiguo y no traía la columna. */
+  isHome?: boolean;
 }
 
 export function normalizeImportedPlates(
@@ -32,6 +38,14 @@ export function normalizeImportedPlates(
         store[plate.toUpperCase()] = {
           fecha: typeof value.fecha === "string" ? value.fecha : "",
           hora: typeof value.hora === "string" ? value.hora : "",
+          ...(typeof value.detections === "number" &&
+          Number.isInteger(value.detections) &&
+          value.detections > 0
+            ? { detections: value.detections }
+            : {}),
+          ...(typeof value.isHome === "boolean"
+            ? { isHome: value.isHome }
+            : {}),
         };
         return store;
       }, {});
@@ -41,6 +55,59 @@ export function normalizeImportedPlates(
   }
 
   return {};
+}
+
+/**
+ * Parsea las líneas del CSV principal de LPD. Cuenta filas válidas
+ * por matrícula (sin columna nueva: el conteo sale de las propias
+ * filas, también con CSV antiguos) y lee IS_HOME solo si la
+ * cabecera lo trae. IS_HOME es la última columna; se lee de la
+ * última posición porque las coordenadas pueden llevar coma con o
+ * sin comillas según se exporte desde HISTORIAL o AJUSTES, y eso
+ * desplaza las posiciones intermedias. Si alguna fila dice SI,
+ * la matrícula cuenta como domicilio.
+ */
+export function parseImportedPlatesCsvLines(lines: string[]): {
+  plates: Record<string, ImportedPlateData>;
+  invalidCount: number;
+} {
+  const plates: Record<string, ImportedPlateData> = {};
+  const firstRowIsHeader = lines[0]?.toUpperCase().includes("MATR") ?? false;
+  const hasIsHomeColumn =
+    firstRowIsHeader &&
+    lines[0]
+      .split(",")
+      .some((header) => header.replace(/"/g, "").trim().toUpperCase() === "IS_HOME");
+  let invalidCount = 0;
+
+  for (let i = firstRowIsHeader ? 1 : 0; i < lines.length; i += 1) {
+    const columns = lines[i].split(",");
+    const plate = columns[0]?.replace(/"/g, "").trim().toUpperCase();
+    if (!plate) continue;
+
+    // A1: solo se importan matrículas con formato español válido
+    // (4 números + 3 consonantes, lib/license-plate.ts). Las inválidas
+    // se descartan y se cuentan; no se importan ni se persisten.
+    if (!isValidSpanishPlate(plate)) {
+      invalidCount += 1;
+      continue;
+    }
+
+    const previous = plates[plate];
+    const isHomeValue = hasIsHomeColumn
+      ? columns[columns.length - 1]?.replace(/"/g, "").trim().toUpperCase()
+      : undefined;
+    plates[plate] = {
+      fecha: columns[1]?.replace(/"/g, "").trim() ?? "",
+      hora: columns[2]?.replace(/"/g, "").trim() ?? "",
+      detections: (previous?.detections ?? 0) + 1,
+      ...(hasIsHomeColumn
+        ? { isHome: previous?.isHome === true || isHomeValue === "SI" }
+        : {}),
+    };
+  }
+
+  return { plates, invalidCount };
 }
 
 export async function getImportedPlates(): Promise<Record<string, ImportedPlateData>> {
@@ -90,28 +157,8 @@ export async function importPlatesCSV(
     .split("\n")
     .filter((line) => line.trim() !== "");
 
-  const newImportedPlates: Record<string, ImportedPlateData> = {};
-  const firstRowIsHeader = lines[0]?.toUpperCase().includes("MATR") ?? false;
-  let invalidCount = 0;
-
-  for (let i = firstRowIsHeader ? 1 : 0; i < lines.length; i += 1) {
-    const columns = lines[i].split(",");
-    const plate = columns[0]?.replace(/"/g, "").trim().toUpperCase();
-    if (!plate) continue;
-
-    // A1: solo se importan matrículas con formato español válido
-    // (4 números + 3 consonantes, lib/license-plate.ts). Las inválidas
-    // se descartan y se cuentan; no se importan ni se persisten.
-    if (!isValidSpanishPlate(plate)) {
-      invalidCount += 1;
-      continue;
-    }
-
-    newImportedPlates[plate] = {
-      fecha: columns[1]?.replace(/"/g, "").trim() ?? "",
-      hora: columns[2]?.replace(/"/g, "").trim() ?? "",
-    };
-  }
+  const { plates: newImportedPlates, invalidCount } =
+    parseImportedPlatesCsvLines(lines);
 
   const previousImportedPlates = await getImportedPlates();
 

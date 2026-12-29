@@ -138,6 +138,9 @@ interface StandardToast {
   id: string;
   message: string;
   type: StandardToastType;
+  /** Solo toast naranja de registro con conteo importado de LPD:
+   * número en negro y casa verde si hay domicilio. */
+  registry?: { detections: number; isHome: boolean };
 }
 
 interface CustomToast {
@@ -277,10 +280,10 @@ const resetScanFlash = () => {
   setScanFlash(false);
 };
 
-const showStandardToast = (message: string, type: StandardToastType) => {
+const showStandardToast = (message: string, type: StandardToastType, registry?: StandardToast['registry']) => {
 if (standardToastTimeoutRef.current) clearTimeout(standardToastTimeoutRef.current);
 const toastId = Date.now().toString();
-setStandardToast({ id: toastId, message, type });
+setStandardToast({ id: toastId, message, type, registry });
     const duration = Math.round(scannerSettingsRef.current.standardToastDurationSeconds * 1_000);
 standardToastTimeoutRef.current = setTimeout(() => setStandardToast(null), duration);
 };
@@ -705,6 +708,7 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
     photoWidth: number,
     photoHeight: number,
     standardMessage: string,
+    standardRegistry: { detections: number; isHome: boolean } | null,
     customMessage: string | null,
     plate: string,
     location: Location.LocationObject | null,
@@ -733,6 +737,12 @@ customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration)
         photoWidth,
         photoHeight,
         standardMessage,
+        ...(standardRegistry
+          ? {
+              standardDetections: standardRegistry.detections,
+              standardIsHome: standardRegistry.isHome,
+            }
+          : {}),
         customMessage,
         plate,
         date: now.toLocaleDateString('es-ES'),
@@ -1091,10 +1101,20 @@ return;
 
       // Toast y sonido ANTES del GPS y del CSV: el aviso no espera al I/O
       // más lento. El guardado en registro sigue después, sin cambios.
-      const standardMessage = `¡${detectedPlate} está en el registro!`;
+      const importedData = importedPlatesRef.current[detectedPlate];
+      const registryInfo =
+        importedData?.detections !== undefined
+          ? {
+              detections: importedData.detections,
+              isHome: importedData.isHome === true,
+            }
+          : null;
+      const standardMessage = registryInfo
+        ? `¡${detectedPlate} en registro! - ${registryInfo.detections} det.`
+        : `¡${detectedPlate} está en el registro!`;
       const customMessage = hasCustomAlert ? `🔔 ${rule?.message}` : null;
 
-      showStandardToast(standardMessage, 'warning');
+      showStandardToast(standardMessage, 'warning', registryInfo ?? undefined);
       detectionToastShown = true;
       playDetectionSound('alert');
 
@@ -1133,6 +1153,7 @@ return;
         photo.width,
         photo.height,
         standardMessage,
+        registryInfo,
         customMessage,
         detectedPlate,
         location,
@@ -1607,7 +1628,24 @@ console.error('Error during scan:', error);
 
         {standardToast && (
           <View style={[styles.standardToast, { backgroundColor: getStandardToastBackgroundColor(standardToast.type) }]} pointerEvents="none">
-            <Text style={styles.toastText}>{standardToast.message}</Text>
+            {standardToast.registry ? (
+              <View style={styles.registryToastRow}>
+                <Text style={styles.toastText}>
+                  {standardToast.message.replace(
+                    ` - ${standardToast.registry.detections} det.`,
+                    ' - ',
+                  )}
+                  <Text style={styles.registryToastCount}>
+                    {standardToast.registry.detections} det.
+                  </Text>
+                </Text>
+                {standardToast.registry.isHome && (
+                  <MaterialIcons name="home" size={20} color="#22C55E" />
+                )}
+              </View>
+            ) : (
+              <Text style={styles.toastText}>{standardToast.message}</Text>
+            )}
           </View>
         )}
         {customToast && (
@@ -1735,9 +1773,26 @@ console.error('Error during scan:', error);
 
           <View style={styles.evidenceToastArea}>
             <View style={styles.evidenceStandardToast}>
-              <Text style={styles.evidenceToastText}>
-                {detectionEvidence.standardMessage}
-              </Text>
+              {detectionEvidence.standardDetections !== undefined ? (
+                <View style={styles.registryToastRow}>
+                  <Text style={styles.evidenceToastText}>
+                    {detectionEvidence.standardMessage.replace(
+                      ` - ${detectionEvidence.standardDetections} det.`,
+                      ' - ',
+                    )}
+                    <Text style={styles.registryToastCount}>
+                      {detectionEvidence.standardDetections} det.
+                    </Text>
+                  </Text>
+                  {detectionEvidence.standardIsHome && (
+                    <MaterialIcons name="home" size={20} color="#22C55E" />
+                  )}
+                </View>
+              ) : (
+                <Text style={styles.evidenceToastText}>
+                  {detectionEvidence.standardMessage}
+                </Text>
+              )}
             </View>
 
             {detectionEvidence.customMessage && (
@@ -1860,6 +1915,8 @@ const styles = StyleSheet.create({
   standardToast: { position: 'absolute', top: 58, alignSelf: 'center', maxWidth: '86%', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 20, zIndex: 100 },
   customToast: { position: 'absolute', top: 116, alignSelf: 'center', maxWidth: '86%', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 20, zIndex: 101, backgroundColor: '#FF3B30' },
   toastText: { color: 'white', fontSize: 16, fontWeight: 'bold', textAlign: 'center' },
+  registryToastRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
+  registryToastCount: { color: '#000000' },
   modeSelector: { flexDirection: 'row', marginBottom: 10, borderRadius: 18, padding: 3, backgroundColor: 'rgba(0,0,0,0.62)' },
   modeButton: { paddingVertical: 7, paddingHorizontal: 17, borderRadius: 15 },
   modeButtonActive: { backgroundColor: '#007AFF' },
