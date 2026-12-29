@@ -42,6 +42,7 @@ jobs:
           fi
       - name: Comprobar tipos y tests (no bloqueante)
         run: |
+          set +e
           # Igual que en Codemagic: de momento no bloquea la build.
           npx --yes pnpm@9.12.0 check; CHECK_STATUS=$?
           npx --yes pnpm@9.12.0 test; TEST_STATUS=$?
