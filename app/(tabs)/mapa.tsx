@@ -19,6 +19,7 @@ import {
 
 import { useFocusEffect } from "expo-router";
 
+import { CLEAN_GOOGLE_MAP_STYLE } from "@/lib/google-map-style";
 import { getDetectionRecordKey } from "@/lib/record-key";
 import {
   parseDetectionCsvRow,
@@ -924,6 +925,13 @@ export default function MapaScreen() {
             mapType={effectiveMapType}
             initialRegion={initialRegion ?? undefined}
             provider={PROVIDER_GOOGLE}
+            customMapStyle={
+              effectiveMapType === "standard"
+                ? CLEAN_GOOGLE_MAP_STYLE
+                : undefined
+            }
+            showsPointsOfInterests={false}
+            showsIndoors={false}
             showsUserLocation
             showsMyLocationButton={false}
             moveOnMarkerPress={false}

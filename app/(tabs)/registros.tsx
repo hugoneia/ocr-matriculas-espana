@@ -23,6 +23,10 @@ import {
   type HomeRecordState,
 } from '@/utils/home-records';
 import { isValidSpanishPlate } from '@/lib/license-plate';
+import {
+  buildLpdHistoryUrl,
+  hasValidRecordCoordinates,
+} from '@/lib/lpd-history-link';
 import { getDetectionRecordKey } from '@/lib/record-key';
 import { normalizeDecimalCommas } from '@/lib/spanish-format';
 import { parseStoredDetections, type StoredDetection } from '@/lib/stored-detections';
@@ -46,6 +50,10 @@ const PLATES_FILE_NAME = 'matriculas_detectadas.csv';
 const ALL_DETECTIONS_MAX_ENTRIES = 500;
 
 const getPlatesFile = () => new File(Paths.document, PLATES_FILE_NAME);
+
+// Cada pulsación de una matrícula genera una petición distinta para
+// LPD, aunque sea la misma matrícula dos veces seguidas.
+let lpdHistoryRequestCounter = 0;
 
 interface ScannedPlate {
   plate: string;
@@ -533,7 +541,46 @@ export default function RegistrosScreen() {
     }
   };
 
+  const openPlateInLpd = async (plate: ScannedPlate) => {
+    lpdHistoryRequestCounter += 1;
+    const requestId = `${Date.now()}-${lpdHistoryRequestCounter}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    const url = buildLpdHistoryUrl(plate.plate, requestId);
+
+    if (!url) {
+      showDialog({
+        title: 'LPD',
+        message: 'Esta matrícula no tiene un formato válido para abrirla en LPD.',
+        type: "error",
+      });
+      return;
+    }
+
+    try {
+      await Linking.openURL(url);
+    } catch (error) {
+      console.error('Error al abrir LPD:', error);
+      // Sin sustituto silencioso: si LPD no se abre, se dice y no se
+      // abre Google Maps en su lugar.
+      showDialog({
+        title: 'LPD',
+        message: 'No se pudo abrir LPD. Comprueba que la aplicación está instalada.',
+        type: "error",
+      });
+    }
+  };
+
   const openPlateLocation = async (plate: ScannedPlate) => {
+    if (!hasValidRecordCoordinates(plate.latitude, plate.longitude)) {
+      showDialog({
+        title: 'Sin ubicación',
+        message: 'Este registro no tiene coordenadas válidas.',
+        type: "info",
+      });
+      return;
+    }
+
     try {
       const plateLabel = plate.plate || 'Vehículo';
       const scheme = Platform.OS === 'ios' ? 'maps:0,0?q=' : 'geo:0,0?q=';
@@ -1257,15 +1304,42 @@ export default function RegistrosScreen() {
             scannedPlates.map((item) => {
               // D8: rojo solo si la matrícula está en el registro importado.
               const inRegistry = item.plate.trim().toUpperCase() in importedPlates;
+              const hasCoordinates = hasValidRecordCoordinates(
+                item.latitude,
+                item.longitude,
+              );
               return (
                 <View key={item.recordId} style={styles.plateItem}>
                   <View>
-                    <TouchableOpacity onPress={() => void openPlateLocation(item)}>
+                    <TouchableOpacity
+                      onPress={() => void openPlateInLpd(item)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Abrir ${item.plate} en el historial de LPD`}
+                    >
                       <Text style={[styles.plateText, inRegistry && styles.plateTextInRegistry]}>{item.manual ? '* ' : ''}{item.plate}</Text>
                     </TouchableOpacity>
                     <Text style={styles.plateSubText}>{item.date} {item.time}</Text>
                   </View>
                   <View style={styles.plateActions}>
+                    <TouchableOpacity
+                      style={[
+                        styles.mapButton,
+                        !hasCoordinates && styles.mapButtonDisabled,
+                      ]}
+                      onPress={() => void openPlateLocation(item)}
+                      accessibilityRole="button"
+                      accessibilityLabel={hasCoordinates
+                        ? `Abrir ubicación de ${item.plate} en Google Maps`
+                        : `${item.plate} no tiene ubicación`}
+                      accessibilityState={{ disabled: !hasCoordinates }}
+                      hitSlop={5}
+                    >
+                      <MaterialIcons
+                        name="map"
+                        size={25}
+                        color={hasCoordinates ? '#007AFF' : '#C7C7CC'}
+                      />
+                    </TouchableOpacity>
                     <TouchableOpacity
                       style={styles.homeButton}
                       onPress={() => void handleToggleHome(item)}
@@ -1338,6 +1412,8 @@ const createStyles = (colors: ThemeColorPalette) => StyleSheet.create({
   statusText: { fontSize: 14, color: colors.success, marginBottom: 12, fontWeight: '500' },
   plateItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: colors.cardInset, paddingVertical: 12, paddingHorizontal: 12, borderRadius: 8, marginBottom: 8 },
   plateActions: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+  mapButton: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
+  mapButtonDisabled: { opacity: 0.45 },
   homeButton: { width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
   deleteButton: { width: 30, height: 38, alignItems: 'center', justifyContent: 'center' },
   plateText: { fontSize: 16, fontWeight: 'bold', color: colors.foreground },
