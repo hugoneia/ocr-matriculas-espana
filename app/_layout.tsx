@@ -1,7 +1,7 @@
 import "@/global.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack, useNavigationContainerRef, usePathname } from "expo-router";
-import { BackHandler, DeviceEventEmitter, Text, View } from "react-native";
+import { BackHandler, DeviceEventEmitter } from "react-native";
 import { ShareIntentModule, useShareIntentContext } from "expo-share-intent";
 
 import { ShareIntentProvider } from "expo-share-intent";
@@ -38,6 +38,8 @@ import {
   type AppDialogConfig,
 } from "@/hooks/use-app-dialog";
 import { AppDialogOverlay } from "@/components/app-dialog-overlay";
+import { ToastLanesOverlay } from "@/components/toast-lanes-overlay";
+import { showSecondaryToast } from "@/lib/toast-lanes";
 import {
   DEFAULT_SCANNER_SETTINGS,
   loadScannerSettings,
@@ -120,30 +122,16 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
   // Mismo estilo que el toast estándar de Cámara (naranja warning
   // #FF9500, nunca rojo: el rojo es solo para matrículas con
   // registro) y misma duración configurada del toast estándar.
-  const [shareToast, setShareToast] = useState<{
-    id: number;
-    message: string;
-  } | null>(null);
-  const shareToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null
-  );
   const showShareToast = useCallback((message: string) => {
-    if (shareToastTimeoutRef.current) {
-      clearTimeout(shareToastTimeoutRef.current);
-    }
-    const toastId = Date.now();
-    setShareToast({ id: toastId, message });
     void loadScannerSettings()
       .catch(() => DEFAULT_SCANNER_SETTINGS)
       .then((settings) => {
         const duration = Math.round(
           settings.standardToastDurationSeconds * 1_000
         );
-        shareToastTimeoutRef.current = setTimeout(() => {
-          setShareToast((current) =>
-            current?.id === toastId ? null : current
-          );
-        }, duration);
+        // Secundario en cascada: nunca tapa ni cancela el naranja de
+        // registro ni el rojo personalizado anclados.
+        showSecondaryToast(message, "csv", duration);
       });
   }, []);
   const shareResultRef = useRef(shareResult);
@@ -580,33 +568,7 @@ function RootLayoutContent({ instanceId }: { instanceId: number }) {
                   }
             }
           />
-          {shareToast && (
-            <View
-              pointerEvents="none"
-              style={{
-                position: "absolute",
-                top: 58,
-                alignSelf: "center",
-                maxWidth: "86%",
-                paddingVertical: 10,
-                paddingHorizontal: 20,
-                borderRadius: 20,
-                zIndex: 100,
-                backgroundColor: "#FF9500",
-              }}
-            >
-              <Text
-                style={{
-                  color: "white",
-                  fontSize: 16,
-                  fontWeight: "bold",
-                  textAlign: "center",
-                }}
-              >
-                {shareToast.message}
-              </Text>
-            </View>
-          )}
+          <ToastLanesOverlay />
           <StatusBar style="auto" />
         </QueryClientProvider>
       </trpc.Provider>

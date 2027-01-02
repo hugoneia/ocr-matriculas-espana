@@ -25,6 +25,12 @@ import {
 } from '@/utils/detection-csv';
 import { type NotificationRule } from '@/lib/notification-rules';
 import {
+  showCustomAlertToast,
+  showRegistryToast,
+  showSecondaryToast,
+  type ToastRegistryInfo,
+} from '@/lib/toast-lanes';
+import {
   buildEvidenceFileName,
   buildEvidenceId,
   enqueueEvidence,
@@ -134,20 +140,6 @@ type GpsStatus = 'checking' | 'active' | 'permission_denied' | 'services_disable
 
 type StandardToastType = 'success' | 'warning' | 'error';
 
-interface StandardToast {
-  id: string;
-  message: string;
-  type: StandardToastType;
-  /** Solo toast naranja de registro con conteo importado de LPD:
-   * número en negro y casa verde si hay domicilio. */
-  registry?: { detections: number; isHome: boolean };
-}
-
-interface CustomToast {
-  id: string;
-  message: string;
-}
-
 // Evidencia en curso de renderizado en la vista oculta: la entrada
 // persistida de la cola más la URI de su foto en documentos.
 type CurrentEvidence = EvidenceQueueEntry & { photoUri: string };
@@ -167,8 +159,6 @@ export default function HomeScreen() {
   const [importedPlates, setImportedPlates] = useState<Record<string, ImportedPlateData>>({});
   const [notificationRules, setNotificationRules] = useState<Record<string, NotificationRule>>({});
   const [globalNotificationsActive, setGlobalNotificationsActive] = useState(true);
-  const [standardToast, setStandardToast] = useState<StandardToast | null>(null);
-  const [customToast, setCustomToast] = useState<CustomToast | null>(null);
   const [zoomIndex, setZoomIndex] = useState(0);
   const [isTorchOn, setIsTorchOn] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('checking');
@@ -222,8 +212,6 @@ export default function HomeScreen() {
   const bypassRegistrationsRef = useRef(false);
   const manualGpsEnabledRef = useRef(false);
   const manualGpsCoordinatesRef = useRef<ManualGpsCoordinate | null>(null);
-  const standardToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const customToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanFlashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // C11: temporizador que devuelve el marco a azul tras una detección.
   const frameColorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -280,20 +268,21 @@ const resetScanFlash = () => {
   setScanFlash(false);
 };
 
-const showStandardToast = (message: string, type: StandardToastType, registry?: StandardToast['registry']) => {
-if (standardToastTimeoutRef.current) clearTimeout(standardToastTimeoutRef.current);
-const toastId = Date.now().toString();
-setStandardToast({ id: toastId, message, type, registry });
-    const duration = Math.round(scannerSettingsRef.current.standardToastDurationSeconds * 1_000);
-standardToastTimeoutRef.current = setTimeout(() => setStandardToast(null), duration);
+// Carriles de toast (lib/toast-lanes.ts): naranja de registro y rojo
+// personalizado anclados con cola FIFO y duración íntegra; gris y
+// negro secundarios en cascada debajo, sustituyéndose entre sí.
+const showStandardToast = (message: string, type: StandardToastType, registry?: ToastRegistryInfo) => {
+  const duration = Math.round(scannerSettingsRef.current.standardToastDurationSeconds * 1_000);
+  if (type === 'warning') {
+    showRegistryToast(message, duration, registry);
+  } else {
+    showSecondaryToast(message, type, duration);
+  }
 };
 
 const showCustomToast = (message: string) => {
-if (customToastTimeoutRef.current) clearTimeout(customToastTimeoutRef.current);
-const toastId = `${Date.now()}-custom`;
-setCustomToast({ id: toastId, message });
-    const duration = Math.round(scannerSettingsRef.current.customToastDurationSeconds * 1_000);
-customToastTimeoutRef.current = setTimeout(() => setCustomToast(null), duration);
+  const duration = Math.round(scannerSettingsRef.current.customToastDurationSeconds * 1_000);
+  showCustomAlertToast(message, duration);
 };
 
   const persistZoomIndex = async (index: number) => {
@@ -1102,16 +1091,19 @@ return;
       // Toast y sonido ANTES del GPS y del CSV: el aviso no espera al I/O
       // más lento. El guardado en registro sigue después, sin cambios.
       const importedData = importedPlatesRef.current[detectedPlate];
-      const registryInfo =
-        importedData?.detections !== undefined
+      const registryInfo: ToastRegistryInfo | null =
+        importedData?.detections !== undefined || importedData?.isHome === true
           ? {
               detections: importedData.detections,
               isHome: importedData.isHome === true,
             }
           : null;
-      const standardMessage = registryInfo
-        ? `¡${detectedPlate} en registro! - ${registryInfo.detections} det.`
-        : `¡${detectedPlate} está en el registro!`;
+      // Texto nuevo siempre, también con registro importado antiguo
+      // sin conteo; número y casa solo si el CSV traía esos datos.
+      const standardMessage =
+        registryInfo?.detections !== undefined
+          ? `¡${detectedPlate} en registro! - ${registryInfo.detections} det.`
+          : `¡${detectedPlate} en registro!`;
       const customMessage = hasCustomAlert ? `🔔 ${rule?.message}` : null;
 
       showStandardToast(standardMessage, 'warning', registryInfo ?? undefined);
@@ -1153,7 +1145,9 @@ return;
         photo.width,
         photo.height,
         standardMessage,
-        registryInfo,
+        registryInfo?.detections !== undefined
+          ? { detections: registryInfo.detections, isHome: registryInfo.isHome }
+          : null,
         customMessage,
         detectedPlate,
         location,
@@ -1540,14 +1534,6 @@ console.error('Error during scan:', error);
     }
   };
 
-  const getStandardToastBackgroundColor = (type: StandardToastType) => {
-    switch (type) {
-      case 'warning': return '#FF9500';
-      case 'error': return '#000000';
-      default: return '#808080';
-    }
-  };
-
   const getGpsPresentation = () => {
     switch (gpsStatus) {
       case 'active': return { label: 'GPS activo', color: '#34C759', icon: 'gps-fixed' as const };
@@ -1625,34 +1611,6 @@ console.error('Error during scan:', error);
         </View>
 
         <Text style={styles.versionLabel} pointerEvents="none">v{APP_VERSION}</Text>
-
-        {standardToast && (
-          <View style={[styles.standardToast, { backgroundColor: getStandardToastBackgroundColor(standardToast.type) }]} pointerEvents="none">
-            {standardToast.registry ? (
-              <View style={styles.registryToastRow}>
-                <Text style={styles.toastText}>
-                  {standardToast.message.replace(
-                    ` - ${standardToast.registry.detections} det.`,
-                    ' - ',
-                  )}
-                  <Text style={styles.registryToastCount}>
-                    {standardToast.registry.detections} det.
-                  </Text>
-                </Text>
-                {standardToast.registry.isHome && (
-                  <MaterialIcons name="home" size={20} color="#22C55E" />
-                )}
-              </View>
-            ) : (
-              <Text style={styles.toastText}>{standardToast.message}</Text>
-            )}
-          </View>
-        )}
-        {customToast && (
-          <View style={styles.customToast} pointerEvents="none">
-            <Text style={styles.toastText}>{customToast.message}</Text>
-          </View>
-        )}
 
         <View style={styles.overlay} pointerEvents="box-none">
           <View style={styles.modeSelector} onLayout={updateMeasuredCenterY(setModeSelectorCenterY)}>
@@ -1912,9 +1870,6 @@ const styles = StyleSheet.create({
   bypassBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 6, paddingHorizontal: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.35)', borderRadius: 14, backgroundColor: 'rgba(0,0,0,0.65)' },
   bypassBadgeText: { color: 'white', fontSize: 11, fontWeight: '700' },
   versionLabel: { position: 'absolute', top: 20, right: 16, color: 'white', fontSize: 12, fontWeight: '600', opacity: 0.4 },
-  standardToast: { position: 'absolute', top: 58, alignSelf: 'center', maxWidth: '86%', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 20, zIndex: 100 },
-  customToast: { position: 'absolute', top: 116, alignSelf: 'center', maxWidth: '86%', paddingVertical: 10, paddingHorizontal: 20, borderRadius: 20, zIndex: 101, backgroundColor: '#FF3B30' },
-  toastText: { color: 'white', fontSize: 16, fontWeight: 'bold', textAlign: 'center' },
   registryToastRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
   registryToastCount: { color: '#000000' },
   modeSelector: { flexDirection: 'row', marginBottom: 10, borderRadius: 18, padding: 3, backgroundColor: 'rgba(0,0,0,0.62)' },
